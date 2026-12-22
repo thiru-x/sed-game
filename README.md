@@ -1,4 +1,6 @@
-# SED — The Traditional Friends Game
+# sed-game
+
+## SED — The Traditional Friends Game
 
 **Three Matches. One Tap. First Place!**
 
