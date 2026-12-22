@@ -1,0 +1,106 @@
+# SED — The Traditional Friends Game
+
+**Three Matches. One Tap. First Place!**
+
+SED is a mobile-friendly, live party card game. Each player chooses three favourites; the server shuffles and deals one card per selection. Players pass one card on their turn. Collect three cards with the same category and name to call SED, claim a place, and let the remaining players continue.
+
+## Features
+
+- Create or join live rooms using short room codes; 3–8 players per game.
+- Host-controlled clockwise or anticlockwise passing, ready status, and live lobby/game updates over WebSockets.
+- Seven favourite categories, including custom entries.
+- Server-generated card IDs, cryptographic shuffle, even dealing, private per-player hands, and server-validated turns and SED calls.
+- SQLite persistence, random player session credentials, reconnection snapshots, and same-device pass-and-play with a private-hand screen.
+- Animated results/leaderboard, restart, responsive layouts, and optional synthesized sound effects.
+
+## Project layout
+
+```text
+sed/
+├── backend/
+│   ├── app/main.py             # FastAPI, persistence boundary, game rules and WebSocket
+│   ├── tests/test_game.py      # API, rules, persistence and WebSocket tests
+│   ├── requirements.txt
+│   └── requirements-dev.txt
+├── frontend/
+│   ├── src/App.tsx             # Home, lobby, selection, game and results
+│   ├── src/api.ts              # Typed REST/WebSocket client
+│   ├── src/index.css
+│   └── vite.config.ts
+└── .env.example
+```
+
+## Run locally on Windows
+
+Use two PowerShell terminals from `E:\sed`.
+
+### Backend (Python 3.11+)
+
+```powershell
+cd E:\sed\backend
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements-dev.txt
+Copy-Item ..\.env.example ..\.env
+python -m uvicorn app.main:app --reload --env-file ..\.env --host 127.0.0.1 --port 8000
+```
+
+The health check is <http://127.0.0.1:8000/api/health>; interactive API docs are at <http://127.0.0.1:8000/docs>.
+
+### Frontend
+
+```powershell
+cd E:\sed\frontend
+npm install
+npm run dev
+```
+
+Open the Vite URL (usually <http://localhost:5173>). Vite proxies both API requests and WebSocket connections to the backend.
+
+### Tests and production build
+
+```powershell
+cd E:\sed\backend
+.\.venv\Scripts\Activate.ps1
+python -m pytest -q
+
+cd E:\sed\frontend
+npm run build
+```
+
+## Configuration
+
+Copy [.env.example](./.env.example) to `.env` and adjust:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SED_DATABASE_PATH` | `data/sed.sqlite3` in `.env.example` | SQLite file location. Relative paths resolve from the backend process working directory. |
+| `SED_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated allowed browser origins. |
+| `VITE_API_BASE_URL` | Empty (same-origin requests) | Frontend build-time API origin. Set to the deployed backend origin when the frontend and backend use separate hosts; REST and WebSocket traffic use this origin. |
+
+The database file is created automatically. `.env`, the SQLite file, and Python/Node build artifacts are ignored by Git.
+
+## Game/API flow
+
+1. Create a multiplayer room or a same-device room; joiners receive separate random session tokens.
+2. Each player submits exactly three category/value selections and readies up.
+3. The host starts once at least three players are ready. The backend generates unique card IDs, securely shuffles and deals the complete deck as evenly as possible.
+4. On each turn, the active player passes exactly one card to the next active player in the selected direction. Calls to SED are allowed at any time and the server checks the caller's actual hand.
+5. A valid call removes exactly three matching cards and awards a position. Once one player remains, they take the last place and the game ends.
+6. `/api/rooms/{code}/ws?token=...` sends public room state plus only the authenticated connection's own hand. A reconnect sends a fresh snapshot; the UI also refreshes the session over REST.
+
+Important routes are `POST /api/rooms`, `POST /api/rooms/{code}/join`, `GET /api/rooms/{code}`, `POST /favorites`, `/ready`, `/direction`, `/start`, `/pass`, `/sed`, and `/reset`. Mutating requests use `Authorization: Bearer <player-token>`.
+
+## Deployment preparation
+
+- Build with `npm run build`; serve `frontend/dist` from a static host.
+- Run FastAPI behind HTTPS/WSS and set `SED_CORS_ORIGINS` to the exact deployed frontend origin. For a separate frontend host, configure `VITE_API_BASE_URL` in the frontend host's build environment to the backend origin (for example, `https://sed-api.example.com`); the browser connects directly to the backend for REST and WebSockets.
+- Mount persistent storage for SQLite and back it up. For a multi-instance production deployment, replace the current SQLite `RoomStore` and in-process WebSocket registry with a PostgreSQL-backed repository and shared pub/sub (for example, Redis); the current implementation is intended for local/single-process use.
+- Use HTTPS/WSS in production, set strict reverse-proxy limits and rate limits for room/session endpoints, and rotate/revoke session credentials if an account system is added.
+
+## Current limitations
+
+- PostgreSQL is a documented production migration target, not an included or tested database adapter. The current room store and live WebSocket registry are local, single-process SQLite/in-memory implementations; horizontal scaling requires shared storage and pub/sub.
+- There is no account system, internet matchmaking, deployment manifest, or hosted database configuration. Anyone with a room code can join while its lobby is open; a player token is required for subsequent actions.
+- Same-device play is intentionally pass-and-play on one browser, so player privacy relies on handing the device to the correct person.

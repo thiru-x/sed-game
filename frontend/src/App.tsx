@@ -1,0 +1,661 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronRight,
+  CircleHelp,
+  Copy,
+  Crown,
+  Gamepad2,
+  Heart,
+  LoaderCircle,
+  LockKeyhole,
+  Medal,
+  RotateCcw,
+  Sparkles,
+  UsersRound,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
+import { api, type Card, type Category, type Credential, type Favorite, type RoomState, socketUrl } from "./api";
+
+type DialogMode = "create" | "join" | "local" | null;
+type Screen = "home" | "lobby" | "game" | "results";
+type SavedSession = { code: string; credentials: Credential[] };
+
+const categories: Category[] = ["Hero", "Fruit", "Colour", "Animal", "Food", "Sports", "Custom"];
+const categoryEmojis: Record<Category, string> = {
+  Hero: "🦸",
+  Fruit: "🍓",
+  Colour: "🎨",
+  Animal: "🐯",
+  Food: "🍕",
+  Sports: "⚽",
+  Custom: "✨",
+};
+const defaultFavorites: Favorite[] = [
+  { category: "Animal", value: "" },
+  { category: "Fruit", value: "" },
+  { category: "Food", value: "" },
+];
+const avatars = ["🧑🏽", "👩🏻", "👨🏾", "👩🏽", "🦊", "🐼"];
+
+function App() {
+  const [screen, setScreen] = useState<Screen>("home");
+  const [dialog, setDialog] = useState<DialogMode>(null);
+  const [roomCode, setRoomCode] = useState("");
+  const [room, setRoom] = useState<RoomState | null>(null);
+  const [credentials, setCredentials] = useState<Credential[]>([]);
+  const [playerName, setPlayerName] = useState("");
+  const [avatar, setAvatar] = useState(avatars[0]);
+  const [localNames, setLocalNames] = useState("");
+  const [joinCode, setJoinCode] = useState("");
+  const [favorites, setFavorites] = useState<Favorite[]>(defaultFavorites);
+  const [selectedCard, setSelectedCard] = useState<string | null>(null);
+  const [privateViewOpen, setPrivateViewOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [connection, setConnection] = useState<"connected" | "reconnecting">("connected");
+  const [soundOn, setSoundOn] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const priorTurn = useRef<string | null>(null);
+  const audioContext = useRef<AudioContext | null>(null);
+
+  const currentCredential = useMemo(() => {
+    if (!room || credentials.length === 0) return null;
+    const targetPlayer =
+      room.mode === "local" && room.status === "game"
+        ? room.current_turn
+        : room.mode === "local" && room.status === "lobby"
+          ? room.players.find((player) => !player.has_favorites)?.id
+          : null;
+    return credentials.find((entry) => entry.player_id === targetPlayer) ?? credentials[0];
+  }, [room, credentials]);
+
+  function saveSession(code: string, logins: Credential[]) {
+    sessionStorage.setItem("sed-session", JSON.stringify({ code, credentials: logins } satisfies SavedSession));
+  }
+
+  function showRoom(nextRoom: RoomState) {
+    setRoom(nextRoom);
+    setScreen(nextRoom.status === "lobby" ? "lobby" : nextRoom.status === "game" ? "game" : "results");
+  }
+
+  function playSound(kind: "pass" | "win") {
+    if (!soundOn || typeof window.AudioContext === "undefined") return;
+    const context = audioContext.current ?? new window.AudioContext();
+    audioContext.current = context;
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.type = "sine";
+    oscillator.frequency.value = kind === "win" ? 740 : 420;
+    gain.gain.setValueAtTime(0.08, context.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, context.currentTime + 0.2);
+    oscillator.connect(gain);
+    gain.connect(context.destination);
+    oscillator.start();
+    oscillator.stop(context.currentTime + 0.2);
+  }
+
+  useEffect(() => {
+    const stored = sessionStorage.getItem("sed-session");
+    if (!stored) return;
+    let session: SavedSession;
+    try {
+      session = JSON.parse(stored) as SavedSession;
+    } catch {
+      sessionStorage.removeItem("sed-session");
+      return;
+    }
+    if (!session.code || !session.credentials?.length) {
+      sessionStorage.removeItem("sed-session");
+      return;
+    }
+    setRoomCode(session.code);
+    setCredentials(session.credentials);
+    api
+      .state(session.code, session.credentials[0].token)
+      .then((result) => showRoom(result.room))
+      .catch(() => {
+        sessionStorage.removeItem("sed-session");
+        setError("Your saved game session has expired. Create or join a new room to play.");
+      });
+  }, []);
+
+  useEffect(() => {
+    if (!room || !roomCode || !currentCredential || screen === "home") return;
+    let stopped = false;
+    let reconnectTimer: number | undefined;
+    let socket: WebSocket | undefined;
+    let retry = 600;
+
+    const connect = () => {
+      if (stopped) return;
+      socket = new WebSocket(socketUrl(roomCode, currentCredential.token));
+      socket.onopen = () => {
+        retry = 600;
+        setConnection("connected");
+      };
+      socket.onmessage = (event) => {
+        const message = JSON.parse(event.data) as { type: string; state?: RoomState };
+        if (message.type === "state" && message.state) {
+          setRoom(message.state);
+          setScreen(
+            message.state.status === "lobby"
+              ? "lobby"
+              : message.state.status === "game"
+                ? "game"
+                : "results",
+          );
+        }
+      };
+      socket.onerror = () => socket?.close();
+      socket.onclose = () => {
+        if (stopped) return;
+        setConnection("reconnecting");
+        reconnectTimer = window.setTimeout(connect, retry);
+        retry = Math.min(retry * 1.7, 8000);
+      };
+    };
+    connect();
+    const poll = window.setInterval(() => {
+      api
+        .state(roomCode, currentCredential.token)
+        .then((result) => {
+          if (!stopped) {
+            setRoom(result.room);
+            setScreen(
+              result.room.status === "lobby"
+                ? "lobby"
+                : result.room.status === "game"
+                  ? "game"
+                  : "results",
+            );
+          }
+        })
+        .catch(() => {
+          if (!stopped) setConnection("reconnecting");
+        });
+    }, 5000);
+    return () => {
+      stopped = true;
+      window.clearInterval(poll);
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      socket?.close();
+    };
+  }, [roomCode, currentCredential?.token, screen === "home"]);
+
+  useEffect(() => {
+    if (room?.mode === "local" && room.status === "game" && room.current_turn !== priorTurn.current) {
+      setPrivateViewOpen(false);
+      setSelectedCard(null);
+      priorTurn.current = room.current_turn;
+    }
+  }, [room?.mode, room?.status, room?.current_turn]);
+
+  function applyResult(result: { room: RoomState }) {
+    setError("");
+    showRoom(result.room);
+  }
+
+  async function enterRoom() {
+    setError("");
+    setLoading(true);
+    try {
+      const name = playerName.trim();
+      if (!name) throw new Error("Please enter your name.");
+      if (dialog === "join") {
+        const result = await api.join(joinCode.trim(), name, avatar);
+        const logins = [{ player_id: result.player_id, token: result.token }];
+        setCredentials(logins);
+        setRoomCode(result.room.code);
+        saveSession(result.room.code, logins);
+        showRoom(result.room);
+      } else if (dialog === "create") {
+        const result = await api.create(name, "multiplayer", avatar);
+        const logins = [{ player_id: result.player_id, token: result.token }];
+        setCredentials(logins);
+        setRoomCode(result.room.code);
+        saveSession(result.room.code, logins);
+        showRoom(result.room);
+      } else if (dialog === "local") {
+        const participants = localNames
+          .split(",")
+          .map((entry) => entry.trim())
+          .filter(Boolean);
+        if (participants.length < 2) throw new Error("Add at least two other players (three players total).");
+        if (participants.length > 7) throw new Error("Same-device games support up to eight players.");
+        const created = await api.create(name, "local", avatar);
+        const logins: Credential[] = [{ player_id: created.player_id, token: created.token }];
+        let latest = created.room;
+        for (const participant of participants) {
+          const joined = await api.join(latest.code, participant, avatars[(logins.length) % avatars.length]);
+          logins.push({ player_id: joined.player_id, token: joined.token });
+          latest = joined.room;
+        }
+        setCredentials(logins);
+        setRoomCode(latest.code);
+        saveSession(latest.code, logins);
+        showRoom(latest);
+      }
+      setDialog(null);
+      setPlayerName("");
+      setAvatar(avatars[0]);
+      setJoinCode("");
+      setLocalNames("");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not enter the room.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function submitFavorites() {
+    if (!room || !currentCredential) return;
+    setError("");
+    setLoading(true);
+    try {
+      const saved = await api.favorites(roomCode, currentCredential.token, favorites);
+      const ready = room.mode === "local"
+        ? await api.ready(roomCode, currentCredential.token, true)
+        : saved;
+      applyResult(ready);
+      setFavorites(defaultFavorites.map((favorite) => ({ ...favorite })));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not save your favourites.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function toggleReady() {
+    if (!room || !currentCredential) return;
+    try {
+      applyResult(await api.ready(roomCode, currentCredential.token, true));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not update your ready status.");
+    }
+  }
+
+  async function startGame() {
+    if (!currentCredential) return;
+    setLoading(true);
+    try {
+      applyResult(await api.start(roomCode, currentCredential.token));
+      playSound("pass");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not start the game.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function passCard() {
+    if (!currentCredential || !selectedCard) return;
+    try {
+      applyResult(await api.pass(roomCode, currentCredential.token, selectedCard));
+      setSelectedCard(null);
+      if (room?.mode === "local") setPrivateViewOpen(false);
+      playSound("pass");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not pass that card.");
+    }
+  }
+
+  async function callSed() {
+    if (!currentCredential) return;
+    try {
+      applyResult(await api.sed(roomCode, currentCredential.token));
+      setPrivateViewOpen(false);
+      playSound("win");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not call SED.");
+    }
+  }
+
+  async function restartGame() {
+    if (!currentCredential) return;
+    setLoading(true);
+    try {
+      applyResult(await api.reset(roomCode, currentCredential.token));
+      setFavorites(defaultFavorites.map((favorite) => ({ ...favorite })));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not restart the game.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function changeDirection(direction: "clockwise" | "anticlockwise") {
+    if (!currentCredential) return;
+    try {
+      applyResult(await api.direction(roomCode, currentCredential.token, direction));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not change the passing direction.");
+    }
+  }
+
+  async function copyRoomCode() {
+    try {
+      await navigator.clipboard.writeText(roomCode);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setError("Clipboard access is unavailable. Share the room code shown here.");
+    }
+  }
+
+  function returnHome() {
+    sessionStorage.removeItem("sed-session");
+    setRoom(null);
+    setCredentials([]);
+    setRoomCode("");
+    setScreen("home");
+    setError("");
+  }
+
+  function updateFavorite(index: number, field: keyof Favorite, value: string) {
+    setFavorites((current) =>
+      current.map((favorite, currentIndex) =>
+        currentIndex === index ? { ...favorite, [field]: value } : favorite,
+      ),
+    );
+  }
+
+  const chosenPlayers = room?.players.filter((player) => player.has_favorites && player.ready).length ?? 0;
+  const isHost = Boolean(room && currentCredential?.player_id === room.host_id);
+  const currentPlayer = room?.players.find((player) => player.id === room.current_turn);
+  const isMyTurn = Boolean(room && currentCredential && room.current_turn === currentCredential.player_id);
+  const needsFavorites = Boolean(
+    room && currentCredential && !room.players.find((player) => player.id === currentCredential.player_id)?.has_favorites,
+  );
+
+  return (
+    <main className="page-shell">
+      <header className="topbar">
+        <button className="wordmark" onClick={returnHome} aria-label="SED home">
+          <span className="wordmark-icon" aria-hidden="true">✳</span>
+          <span>sed<span className="wordmark-period">.</span></span>
+        </button>
+        <div className="topbar-actions">
+          {screen !== "home" && (
+            <span className={`connection-pill ${connection}`}>
+              <span className="connection-dot" />
+              {connection === "connected" ? "Live game" : "Reconnecting"}
+            </span>
+          )}
+          <button className="how-link" onClick={() => document.getElementById("how-to-play")?.scrollIntoView({ behavior: "smooth" })}>
+            <CircleHelp size={17} strokeWidth={2.2} />
+            <span>How to play</span>
+          </button>
+        </div>
+      </header>
+
+      {screen === "home" && (
+        <>
+          <section className="hero" id="home">
+            <div className="hero-copy">
+              <motion.div className="eyebrow" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}>
+                <Sparkles size={14} fill="currentColor" />
+                A little nostalgia. A lot of chaos.
+              </motion.div>
+              <motion.h1 initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.08 }}>
+                Ready, set,
+                <span className="title-last-line"> say <span className="sed-word">SED!</span></span>
+              </motion.h1>
+              <motion.p className="hero-description" initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.16 }}>
+                Your favourite things. A shuffled hand. One sneaky pass.
+                Match three and be the first to call it!
+              </motion.p>
+              <motion.div className="mode-buttons" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.25 }}>
+                <button className="button button-primary" onClick={() => setDialog("create")}>
+                  <UsersRound size={19} /> Create a room <ArrowRight className="button-arrow" size={18} />
+                </button>
+                <button className="button button-secondary" onClick={() => setDialog("join")}>
+                  <ArrowRight size={18} /> Join with a code <ChevronRight className="button-arrow" size={18} />
+                </button>
+                <button className="button button-secondary" onClick={() => setDialog("local")}>
+                  <Gamepad2 size={19} /> Play on same device <ChevronRight className="button-arrow" size={18} />
+                </button>
+              </motion.div>
+              <div className="social-proof">
+                <div className="avatar-stack" aria-hidden="true"><span>🧑🏽</span><span>👩🏻</span><span>👨🏾</span><span>👩🏽</span></div>
+                <p><strong>Better with your people.</strong> 3–8 players</p>
+              </div>
+            </div>
+
+            <motion.div className="game-art" aria-label="Illustration of colourful paper cards: mango, tiger, and football" initial={{ opacity: 0, scale: 0.92, rotate: 2 }} animate={{ opacity: 1, scale: 1, rotate: 0 }} transition={{ delay: 0.12, type: "spring", stiffness: 90 }}>
+              <span className="art-spark art-spark-one">✦</span><span className="art-spark art-spark-two">✳</span><span className="art-spark art-spark-three">✦</span>
+              <div className="paper-card card-back card-back-one"><span>✿</span></div>
+              <div className="paper-card card-back card-back-two"><span>★</span></div>
+              <div className="paper-card card-feature"><span className="card-tape" /><span className="card-emoji">🥭</span><span className="card-label">MANGO</span></div>
+              <div className="paper-card card-small card-small-top"><span className="card-emoji">🐯</span><span className="card-label">TIGER</span></div>
+              <div className="paper-card card-small card-small-bottom"><span className="card-emoji">⚽</span><span className="card-label">GOAL!</span></div>
+              <div className="sed-stamp"><span>3 MATCHES</span><strong>SED!</strong></div>
+              <span className="doodle-heart" aria-hidden="true"><Heart size={30} /></span>
+            </motion.div>
+            <a className="scroll-cue" href="#how-to-play"><span>THE GAME IN A NUTSHELL</span><ArrowDown size={16} /></a>
+          </section>
+          <section className="how-section" id="how-to-play">
+            <div className="section-heading">
+              <span className="section-kicker">OLD-SCHOOL FUN, NEW-SCHOOL CREW</span>
+              <h2>Three matches. One tap. <span>First place!</span></h2>
+            </div>
+            <div className="steps-grid">
+              <article className="step-card step-yellow"><span className="step-number">01</span><span className="step-illustration">💭</span><h3>Pick your faves</h3><p>Everyone writes down three things they love. Actor? Snack? Weird obsession? You decide.</p></article>
+              <article className="step-card step-lilac"><span className="step-number">02</span><span className="step-illustration">🃏</span><h3>Shuffle &amp; pass</h3><p>Cards get mixed up and dealt out. Pass one card along and see what lands in your hand.</p></article>
+              <article className="step-card step-peach"><span className="step-number">03</span><span className="step-illustration">🏆</span><h3>Match three. Call SED!</h3><p>Got three of a kind? Tap SED before anyone else and claim your spot on the leaderboard.</p></article>
+            </div>
+            <div className="bottom-note"><span className="note-icon">✳</span><span>It doesn’t matter whose favourite it was. If you have three matching cards, you can call SED!</span></div>
+          </section>
+          <footer className="footer"><span className="footer-brand">✳ sed.</span><span>Made for game nights, cousins &amp; chaos.</span><a className="developer-credit" href="https://www.linkedin.com/in/thiru-x" target="_blank" rel="noreferrer">Developer: <strong>Thiru</strong> · Student ↗</a><span className="footer-right">A little Tamil Nadu nostalgia <span>♥</span></span></footer>
+        </>
+      )}
+
+      {screen === "lobby" && room && (
+        <motion.section className="game-shell lobby-shell" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
+          <button className="back-link" onClick={returnHome}><ArrowLeft size={16} /> Leave room</button>
+          <div className="lobby-heading">
+            <div><span className="section-kicker">THE TABLE IS OPEN</span><h1>Game night<span className="sed-word">!</span></h1><p>Gather your gang, pick three favourites, and get ready to pass.</p></div>
+            <button className="room-code-card" onClick={copyRoomCode} aria-label="Copy room code">
+              <span>ROOM CODE</span><strong>{room.code}</strong><small>{copied ? <><Check size={12} /> Copied</> : <><Copy size={12} /> Tap to copy</>}</small>
+            </button>
+          </div>
+          <div className="lobby-grid">
+            <section className="game-panel player-panel">
+              <div className="panel-heading"><div><span className="section-kicker">THE CREW</span><h2>Players <span>{room.players.length}/8</span></h2></div><span className="table-status"><i /> Lobby open</span></div>
+              <div className="player-list">
+                {room.players.map((player, index) => (
+                  <motion.div className="player-row" key={player.id} layout>
+                    <span className={`player-avatar avatar-${index % 5}`}>{player.avatar}</span>
+                    <span className="player-name">{player.name}{player.id === room.host_id && <small>HOST</small>}</span>
+                    <span className={`ready-label ${player.ready ? "is-ready" : ""}`}>{player.ready ? <><Check size={13} /> Ready</> : player.has_favorites ? "Not ready" : "Choosing faves"}</span>
+                  </motion.div>
+                ))}
+                {room.players.length < 3 && <div className="invite-note"><UsersRound size={17} /><span>Invite at least {3 - room.players.length} more player{3 - room.players.length === 1 ? "" : "s"} to start.</span></div>}
+              </div>
+              {isHost && (
+                <div className="host-controls">
+                  <span>Pass direction</span>
+                  <div className="direction-switch">
+                    <button className={room.direction === "clockwise" ? "selected" : ""} onClick={() => changeDirection("clockwise")}>↻ Clockwise</button>
+                    <button className={room.direction === "anticlockwise" ? "selected" : ""} onClick={() => changeDirection("anticlockwise")}>↺ Anticlockwise</button>
+                  </div>
+                </div>
+              )}
+            </section>
+            <section className="game-panel selection-panel">
+              {needsFavorites ? (
+                <>
+                  <div className="panel-heading"><div><span className="section-kicker">{room.mode === "local" ? "PASS THE DEVICE" : "YOUR TURN TO PICK"}</span><h2>{room.mode === "local" ? `Faves for ${room.players.find((player) => player.id === currentCredential?.player_id)?.name}` : "Pick your faves"}</h2></div><span className="pick-count">3 picks</span></div>
+                  {room.mode === "local" && <p className="private-note"><LockKeyhole size={15} /> Only this player should look at the screen.</p>}
+                  <div className="favorite-fields">
+                    {favorites.map((favorite, index) => (
+                      <label className="favorite-field" key={index}>
+                        <span className="favorite-emoji">{categoryEmojis[favorite.category]}</span>
+                        <select value={favorite.category} onChange={(event) => updateFavorite(index, "category", event.target.value)}>
+                          {categories.map((category) => <option key={category} value={category}>{category}</option>)}
+                        </select>
+                        <input value={favorite.value} maxLength={32} onChange={(event) => updateFavorite(index, "value", event.target.value)} placeholder={favorite.category === "Custom" ? "Your own idea" : `A ${favorite.category.toLowerCase()} you love`} />
+                      </label>
+                    ))}
+                  </div>
+                  <button className="button button-primary wide-button" disabled={loading || favorites.some((favorite) => !favorite.value.trim())} onClick={submitFavorites}>
+                    {loading ? <LoaderCircle className="spin" size={18} /> : <Check size={18} />}
+                    {room.mode === "local" ? "Save & pass device" : "Save my favourites"}
+                  </button>
+                </>
+              ) : (
+                <div className="waiting-panel">
+                  <span className="waiting-emoji">{chosenPlayers === room.players.length && room.players.length >= 3 ? "🎉" : "📝"}</span>
+                  <span className="section-kicker">{room.mode === "local" ? "ALL PICKS ARE PRIVATE" : "NICE PICKS"}</span>
+                  <h2>{chosenPlayers === room.players.length && room.players.length >= 3 ? "The crew is ready!" : "Waiting on the crew"}</h2>
+                  <p>{room.mode === "local" ? "Everyone’s favourites are locked in. The host can deal the cards." : "Your picks are saved. Ready up when you’re set."}</p>
+                  {room.mode === "multiplayer" && !room.players.find((player) => player.id === currentCredential?.player_id)?.ready && (
+                    <button className="button button-primary wide-button" onClick={toggleReady}><Check size={17} /> I’m ready</button>
+                  )}
+                  {room.mode === "local" && credentials.some((credential) => !room.players.find((player) => player.id === credential.player_id)?.has_favorites) && (
+                    <p className="private-note"><LockKeyhole size={15} /> Pass the device to the next player to pick.</p>
+                  )}
+                </div>
+              )}
+            </section>
+          </div>
+          <div className="start-bar">
+            <span>{chosenPlayers} of {room.players.length} players ready</span>
+            {isHost ? (
+              <button className="button button-primary" disabled={loading || room.players.length < 3 || chosenPlayers !== room.players.length} onClick={startGame}>
+                {loading ? <LoaderCircle className="spin" size={18} /> : <Sparkles size={18} />} Deal the cards
+              </button>
+            ) : <span className="host-waiting">The host will start the game when everyone’s ready.</span>}
+          </div>
+        </motion.section>
+      )}
+
+      {screen === "game" && room && (
+        <motion.section className="game-shell active-game-shell" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
+          <div className="game-toolbar">
+            <button className="back-link" onClick={returnHome}><ArrowLeft size={16} /> Leave game</button>
+            <div className="round-pill"><span>ROUND</span><strong>{room.round}</strong></div>
+            <button className="sound-toggle" onClick={() => setSoundOn((enabled) => !enabled)} aria-label={soundOn ? "Mute game sounds" : "Enable game sounds"}>
+              {soundOn ? <Volume2 size={18} /> : <VolumeX size={18} />} <span>{soundOn ? "Sound on" : "Sound off"}</span>
+            </button>
+          </div>
+          <div className="active-game-heading"><span className="section-kicker">PASS ONE CARD. KEEP YOUR EYES OPEN.</span><h1>Make your move<span className="sed-word">!</span></h1><p>{room.last_event?.message ?? "Collect three identical cards and shout SED!"}</p></div>
+          <div className="game-grid">
+            <section className="game-panel hand-panel">
+              {room.mode === "local" && !privateViewOpen ? (
+                <div className="privacy-screen">
+                  <span className="privacy-lock"><LockKeyhole size={29} /></span>
+                  <span className="section-kicker">PRIVATE HAND</span>
+                  <h2>Pass the device to<br />{currentPlayer?.name ?? "the next player"}</h2>
+                  <p>Make sure nobody else can see the cards.</p>
+                  <button className="button button-primary wide-button" onClick={() => setPrivateViewOpen(true)}><EyeIcon /> Reveal my cards</button>
+                </div>
+              ) : (
+                <>
+                  <div className="panel-heading"><div><span className="section-kicker">YOUR CARDS</span><h2>{room.mode === "local" ? currentPlayer?.name : "Your hand"}</h2></div><span className="pick-count">{room.hand.length} cards</span></div>
+                  {room.mode === "multiplayer" && !isMyTurn && <p className="private-note"><span className="turn-dot" /> {currentPlayer?.name ?? "Another player"} is passing. Your hand stays private.</p>}
+                  <div className="hand-cards">
+                    {room.hand.map((card, index) => <GameCard key={card.id} card={card} index={index} selected={selectedCard === card.id} onSelect={() => setSelectedCard(card.id)} disabled={!isMyTurn} />)}
+                    {room.hand.length === 0 && <p className="empty-hand">No cards left in your hand.</p>}
+                  </div>
+                  <div className="game-actions">
+                    <button className="button button-secondary" disabled={!selectedCard || !isMyTurn} onClick={passCard}><ArrowRight size={18} /> Pass one card</button>
+                    <button className="button button-sed" onClick={callSed}><Sparkles size={18} /> Call SED!</button>
+                  </div>
+                  {!isMyTurn && room.mode === "multiplayer" && <p className="turn-hint">You can call SED whenever you have three matches.</p>}
+                </>
+              )}
+            </section>
+            <aside className="game-side">
+              <section className="game-panel table-panel">
+                <div className="panel-heading"><div><span className="section-kicker">AT THE TABLE</span><h2>Players</h2></div><span className="table-status"><i /> {room.direction === "clockwise" ? "Clockwise" : "Anticlockwise"}</span></div>
+                <div className="player-list compact-list">
+                  {room.players.map((player, index) => {
+                    const ranking = room.rankings.find((entry) => entry.player_id === player.id);
+                    const active = player.id === room.current_turn && room.status === "game";
+                    return <div className={`player-row ${active ? "is-turn" : ""}`} key={player.id}>
+                      <span className={`player-avatar avatar-${index % 5}`}>{player.avatar}</span>
+                      <span className="player-name">{player.name}</span>
+                      <span className="player-count">{ranking ? <><Medal size={13} /> #{ranking.position}</> : player.active ? `${player.hand_count} cards` : "Done"}</span>
+                      {active && <span className="turn-indicator">UP</span>}
+                    </div>;
+                  })}
+                </div>
+              </section>
+              {room.rankings.length > 0 && <section className="game-panel mini-rankings"><span className="section-kicker">FINISHERS</span>{room.rankings.map((rank) => <p key={rank.player_id}><Crown size={14} /> <strong>#{rank.position}</strong> {rank.name}</p>)}</section>}
+              <div className="sed-reminder"><span>✳</span><p>Three identical cards?<br /><strong>Call SED to claim your place!</strong></p></div>
+            </aside>
+          </div>
+          <div className="game-footer-note"><span className="connection-dot" /> Live table <span>·</span> Room {room.code}</div>
+        </motion.section>
+      )}
+
+      {screen === "results" && room && (
+        <motion.section className="game-shell results-shell" initial={{ opacity: 0, scale: 0.96 }} animate={{ opacity: 1, scale: 1 }}>
+          <div className="confetti" aria-hidden="true">{Array.from({ length: 28 }, (_, index) => <i key={index} style={{ left: `${(index * 37) % 100}%`, animationDelay: `${(index % 9) * 0.17}s`, background: ["#ff684d", "#ffd166", "#86c9a2", "#a58bd3", "#61b7cb"][index % 5] }} />)}</div>
+          <span className="results-trophy">🏆</span>
+          <span className="section-kicker">GAME NIGHT, MADE</span>
+          <h1>That’s a wrap<span className="sed-word">!</span></h1>
+          <p className="results-subtitle">Every card passed. Every place earned. Look at this crew!</p>
+          <div className="leaderboard">
+            {room.rankings.map((rank, index) => <motion.div className={`leader-row rank-${rank.position}`} key={rank.player_id} initial={{ opacity: 0, x: -12 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: index * 0.12 }}>
+              <span className="rank-medal">{rank.position === 1 ? "🥇" : rank.position === 2 ? "🥈" : rank.position === 3 ? "🥉" : `${rank.position}`}</span>
+              <span className="leader-name">{rank.name}</span><span className="leader-place">{rank.position === 1 ? "SED champion!" : `Place ${rank.position}`}</span>
+            </motion.div>)}
+          </div>
+          <div className="results-actions">
+            {isHost && <button className="button button-primary" onClick={restartGame} disabled={loading}><RotateCcw size={17} /> Play again</button>}
+            <button className="button button-secondary" onClick={returnHome}>Back home</button>
+          </div>
+        </motion.section>
+      )}
+
+      {error && <motion.div className="error-toast" role="alert" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }}>
+        <span>{error}</span><button onClick={() => setError("")} aria-label="Dismiss error"><X size={17} /></button>
+      </motion.div>}
+
+      <AnimatePresence>
+        {dialog && (
+          <motion.div className="dialog-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onMouseDown={(event) => { if (event.target === event.currentTarget) setDialog(null); }}>
+            <motion.section className="coming-dialog game-dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title" initial={{ opacity: 0, y: 18, scale: 0.96 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 12, scale: 0.97 }}>
+              <button className="dialog-close" onClick={() => setDialog(null)} aria-label="Close"><X size={19} /></button>
+              <span className="dialog-emoji" aria-hidden="true">{dialog === "join" ? "🫶" : dialog === "local" ? "🎲" : "🎉"}</span>
+              <span className="dialog-kicker">LET’S PLAY</span>
+              <h2 id="dialog-title">{dialog === "join" ? "Join the table" : dialog === "local" ? "Pass & play" : "Start a new game"}</h2>
+              <p>{dialog === "join" ? "Enter the room code your friend shared." : dialog === "local" ? "One device, all your favourite people." : "Pick a name. We’ll deal you in."}</p>
+              <div className="dialog-fields">
+                <label>Your name<input autoFocus maxLength={24} value={playerName} onChange={(event) => setPlayerName(event.target.value)} placeholder="e.g. Mango fan" /></label>
+                <fieldset className="avatar-picker"><legend>Pick an avatar</legend>{avatars.map((option) => <button type="button" key={option} className={avatar === option ? "selected" : ""} onClick={() => setAvatar(option)} aria-label={`Choose ${option}`} aria-pressed={avatar === option}>{option}</button>)}</fieldset>
+                {dialog === "join" && <label>Room code<input maxLength={5} value={joinCode} onChange={(event) => setJoinCode(event.target.value.toUpperCase())} placeholder="e.g. K7M2P" /></label>}
+                {dialog === "local" && <label>Other players <small>Separate names with commas. 2–7 extra players.</small><textarea value={localNames} onChange={(event) => setLocalNames(event.target.value)} placeholder="Ari, Bo, Cleo" rows={2} /></label>}
+              </div>
+              <button className="button button-primary dialog-button" disabled={loading || !playerName.trim() || (dialog === "join" && !joinCode.trim())} onClick={enterRoom}>
+                {loading ? <LoaderCircle className="spin" size={17} /> : null}{dialog === "join" ? "Join game" : dialog === "local" ? "Set up the table" : "Create room"}<ArrowRight size={16} />
+              </button>
+            </motion.section>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </main>
+  );
+}
+
+function GameCard({ card, index, selected, onSelect, disabled }: { card: Card; index: number; selected: boolean; onSelect: () => void; disabled: boolean }) {
+  return (
+    <motion.button className={`hand-card ${selected ? "is-selected" : ""}`} onClick={onSelect} disabled={disabled} initial={{ opacity: 0, y: 14, rotate: index % 2 ? 4 : -4 }} animate={{ opacity: 1, y: 0, rotate: selected ? -4 : index % 2 ? 2 : -2 }} whileHover={{ y: -5 }} transition={{ delay: index * 0.045 }} aria-pressed={selected}>
+      <span className="hand-card-category">{card.category}</span><span className="hand-card-emoji">{card.emoji}</span><strong>{card.value}</strong><span className="hand-card-select">{selected ? <Check size={14} /> : "Tap to pass"}</span>
+    </motion.button>
+  );
+}
+
+function EyeIcon() {
+  return <LockKeyhole size={17} />;
+}
+
+export default App;
