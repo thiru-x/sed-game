@@ -13,15 +13,15 @@ import {
   Heart,
   LoaderCircle,
   LockKeyhole,
-  Medal,
   RotateCcw,
   Sparkles,
   UsersRound,
+  UserMinus,
   Volume2,
   VolumeX,
   X,
 } from "lucide-react";
-import { api, type Card, type Category, type Credential, type Favorite, type RoomState, socketUrl } from "./api";
+import { api, type Card, type Category, type Credential, type RoomState, socketUrl } from "./api";
 
 type DialogMode = "create" | "join" | "local" | null;
 type Screen = "home" | "lobby" | "game" | "results";
@@ -37,11 +37,6 @@ const categoryEmojis: Record<Category, string> = {
   Sports: "⚽",
   Custom: "✨",
 };
-const defaultFavorites: Favorite[] = [
-  { category: "Animal", value: "" },
-  { category: "Fruit", value: "" },
-  { category: "Food", value: "" },
-];
 const avatars = ["🧑🏽", "👩🏻", "👨🏾", "👩🏽", "🦊", "🐼"];
 
 function App() {
@@ -54,7 +49,7 @@ function App() {
   const [avatar, setAvatar] = useState(avatars[0]);
   const [localNames, setLocalNames] = useState("");
   const [joinCode, setJoinCode] = useState("");
-  const [favorites, setFavorites] = useState<Favorite[]>(defaultFavorites);
+  const [favoriteValue, setFavoriteValue] = useState("");
   const [selectedCard, setSelectedCard] = useState<string | null>(null);
   const [privateViewOpen, setPrivateViewOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -83,6 +78,15 @@ function App() {
   function showRoom(nextRoom: RoomState) {
     setRoom(nextRoom);
     setScreen(nextRoom.status === "lobby" ? "lobby" : nextRoom.status === "game" ? "game" : "results");
+  }
+
+  function handleRemovedSession() {
+    sessionStorage.removeItem("sed-session");
+    setRoom(null);
+    setRoomCode("");
+    setCredentials([]);
+    setScreen("home");
+    setError("The host removed you from this room.");
   }
 
   function playSound(kind: "pass" | "win") {
@@ -154,8 +158,12 @@ function App() {
         }
       };
       socket.onerror = () => socket?.close();
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         if (stopped) return;
+        if (event.code === 4403 || event.code === 4401) {
+          handleRemovedSession();
+          return;
+        }
         setConnection("reconnecting");
         reconnectTimer = window.setTimeout(connect, retry);
         retry = Math.min(retry * 1.7, 8000);
@@ -177,8 +185,13 @@ function App() {
             );
           }
         })
-        .catch(() => {
-          if (!stopped) setConnection("reconnecting");
+        .catch((reason: unknown) => {
+          if (!stopped) {
+            setConnection("reconnecting");
+            if (reason instanceof Error && reason.message === "A valid player session is required.") {
+              handleRemovedSession();
+            }
+          }
         });
     }, 5000);
     return () => {
@@ -259,12 +272,12 @@ function App() {
     setError("");
     setLoading(true);
     try {
-      const saved = await api.favorites(roomCode, currentCredential.token, favorites);
+      const saved = await api.favorite(roomCode, currentCredential.token, favoriteValue);
       const ready = room.mode === "local"
         ? await api.ready(roomCode, currentCredential.token, true)
         : saved;
       applyResult(ready);
-      setFavorites(defaultFavorites.map((favorite) => ({ ...favorite })));
+      setFavoriteValue("");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not save your favourites.");
     } finally {
@@ -282,10 +295,10 @@ function App() {
   }
 
   async function startGame() {
-    if (!currentCredential) return;
+    if (!hostCredential) return;
     setLoading(true);
     try {
-      applyResult(await api.start(roomCode, currentCredential.token));
+      applyResult(await api.start(roomCode, hostCredential.token));
       playSound("pass");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not start the game.");
@@ -318,11 +331,11 @@ function App() {
   }
 
   async function restartGame() {
-    if (!currentCredential) return;
+    if (!hostCredential) return;
     setLoading(true);
     try {
-      applyResult(await api.reset(roomCode, currentCredential.token));
-      setFavorites(defaultFavorites.map((favorite) => ({ ...favorite })));
+      applyResult(await api.reset(roomCode, hostCredential.token));
+      setFavoriteValue("");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not restart the game.");
     } finally {
@@ -336,6 +349,29 @@ function App() {
       applyResult(await api.direction(roomCode, currentCredential.token, direction));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not change the passing direction.");
+    }
+  }
+
+  async function changeCategory(category: Category) {
+    if (!hostCredential) return;
+    try {
+      applyResult(await api.category(roomCode, hostCredential.token, category));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not change the room category.");
+    }
+  }
+
+  async function removePlayer(playerId: string, name: string) {
+    if (!room || !hostCredential || !window.confirm(`Remove ${name} from this room?`)) return;
+    try {
+      const result = await api.removePlayer(roomCode, hostCredential.token, playerId);
+      const remainingCredentials = credentials.filter((entry) => entry.player_id !== playerId);
+      setCredentials(remainingCredentials);
+      saveSession(roomCode, remainingCredentials);
+      setFavoriteValue("");
+      applyResult(result);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not remove that player.");
     }
   }
 
@@ -358,18 +394,12 @@ function App() {
     setError("");
   }
 
-  function updateFavorite(index: number, field: keyof Favorite, value: string) {
-    setFavorites((current) =>
-      current.map((favorite, currentIndex) =>
-        currentIndex === index ? { ...favorite, [field]: value } : favorite,
-      ),
-    );
-  }
-
   const chosenPlayers = room?.players.filter((player) => player.has_favorites && player.ready).length ?? 0;
-  const isHost = Boolean(room && currentCredential?.player_id === room.host_id);
+  const hostCredential = room ? credentials.find((entry) => entry.player_id === room.host_id) : null;
+  const isHost = Boolean(room && hostCredential);
   const currentPlayer = room?.players.find((player) => player.id === room.current_turn);
   const isMyTurn = Boolean(room && currentCredential && room.current_turn === currentCredential.player_id);
+  const opponents = room?.players.filter((player) => player.id !== currentCredential?.player_id) ?? [];
   const needsFavorites = Boolean(
     room && currentCredential && !room.players.find((player) => player.id === currentCredential.player_id)?.has_favorites,
   );
@@ -408,7 +438,7 @@ function App() {
                 <span className="title-last-line"> say <span className="sed-word">SED!</span></span>
               </motion.h1>
               <motion.p className="hero-description" initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.16 }}>
-                Your favourite things. A shuffled hand. One sneaky pass.
+                One favourite becomes three matching cards. A shuffled hand. One sneaky pass.
                 Match three and be the first to call it!
               </motion.p>
               <motion.div className="mode-buttons" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.25 }}>
@@ -446,7 +476,7 @@ function App() {
               <h2>Three matches. One tap. <span>First place!</span></h2>
             </div>
             <div className="steps-grid">
-              <article className="step-card step-yellow"><span className="step-number">01</span><span className="step-illustration">💭</span><h3>Pick your faves</h3><p>Everyone writes down three things they love. Actor? Snack? Weird obsession? You decide.</p></article>
+              <article className="step-card step-yellow"><span className="step-number">01</span><span className="step-illustration">💭</span><h3>Pick one fave</h3><p>The host picks a category. Everyone chooses one favourite, and it becomes three matching cards.</p></article>
               <article className="step-card step-lilac"><span className="step-number">02</span><span className="step-illustration">🃏</span><h3>Shuffle &amp; pass</h3><p>Cards get mixed up and dealt out. Pass one card along and see what lands in your hand.</p></article>
               <article className="step-card step-peach"><span className="step-number">03</span><span className="step-illustration">🏆</span><h3>Match three. Call SED!</h3><p>Got three of a kind? Tap SED before anyone else and claim your spot on the leaderboard.</p></article>
             </div>
@@ -460,7 +490,7 @@ function App() {
         <motion.section className="game-shell lobby-shell" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
           <button className="back-link" onClick={returnHome}><ArrowLeft size={16} /> Leave room</button>
           <div className="lobby-heading">
-            <div><span className="section-kicker">THE TABLE IS OPEN</span><h1>Game night<span className="sed-word">!</span></h1><p>Gather your gang, pick three favourites, and get ready to pass.</p></div>
+            <div><span className="section-kicker">THE TABLE IS OPEN</span><h1>Game night<span className="sed-word">!</span></h1><p>The host picks a category. Choose one favourite, get three cards, and get ready to pass.</p></div>
             <button className="room-code-card" onClick={copyRoomCode} aria-label="Copy room code">
               <span>ROOM CODE</span><strong>{room.code}</strong><small>{copied ? <><Check size={12} /> Copied</> : <><Copy size={12} /> Tap to copy</>}</small>
             </button>
@@ -474,16 +504,29 @@ function App() {
                     <span className={`player-avatar avatar-${index % 5}`}>{player.avatar}</span>
                     <span className="player-name">{player.name}{player.id === room.host_id && <small>HOST</small>}</span>
                     <span className={`ready-label ${player.ready ? "is-ready" : ""}`}>{player.ready ? <><Check size={13} /> Ready</> : player.has_favorites ? "Not ready" : "Choosing faves"}</span>
+                    {isHost && player.id !== room.host_id && (
+                      <button className="remove-player-button" onClick={() => removePlayer(player.id, player.name)} aria-label={`Remove ${player.name}`} title={`Remove ${player.name}`}>
+                        <UserMinus size={15} />
+                      </button>
+                    )}
                   </motion.div>
                 ))}
                 {room.players.length < 3 && <div className="invite-note"><UsersRound size={17} /><span>Invite at least {3 - room.players.length} more player{3 - room.players.length === 1 ? "" : "s"} to start.</span></div>}
               </div>
               {isHost && (
                 <div className="host-controls">
-                  <span>Pass direction</span>
-                  <div className="direction-switch">
-                    <button className={room.direction === "clockwise" ? "selected" : ""} onClick={() => changeDirection("clockwise")}>↻ Clockwise</button>
-                    <button className={room.direction === "anticlockwise" ? "selected" : ""} onClick={() => changeDirection("anticlockwise")}>↺ Anticlockwise</button>
+                  <label className="category-control">
+                    <span>Room category</span>
+                    <select value={room.category} onChange={(event) => changeCategory(event.target.value as Category)} disabled={room.status !== "lobby"}>
+                      {categories.map((category) => <option key={category} value={category}>{categoryEmojis[category]} {category}</option>)}
+                    </select>
+                  </label>
+                  <div className="direction-control">
+                    <span>Pass direction</span>
+                    <div className="direction-switch">
+                      <button className={room.direction === "clockwise" ? "selected" : ""} onClick={() => changeDirection("clockwise")}>↻ Clockwise</button>
+                      <button className={room.direction === "anticlockwise" ? "selected" : ""} onClick={() => changeDirection("anticlockwise")}>↺ Anticlockwise</button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -491,20 +534,11 @@ function App() {
             <section className="game-panel selection-panel">
               {needsFavorites ? (
                 <>
-                  <div className="panel-heading"><div><span className="section-kicker">{room.mode === "local" ? "PASS THE DEVICE" : "YOUR TURN TO PICK"}</span><h2>{room.mode === "local" ? `Faves for ${room.players.find((player) => player.id === currentCredential?.player_id)?.name}` : "Pick your faves"}</h2></div><span className="pick-count">3 picks</span></div>
+                  <div className="panel-heading"><div><span className="section-kicker">{room.mode === "local" ? "PASS THE DEVICE" : "YOUR TURN TO PICK"}</span><h2>{room.mode === "local" ? `Fave for ${room.players.find((player) => player.id === currentCredential?.player_id)?.name}` : "Pick one fave"}</h2></div><span className="pick-count">1 pick · 3 cards</span></div>
                   {room.mode === "local" && <p className="private-note"><LockKeyhole size={15} /> Only this player should look at the screen.</p>}
-                  <div className="favorite-fields">
-                    {favorites.map((favorite, index) => (
-                      <label className="favorite-field" key={index}>
-                        <span className="favorite-emoji">{categoryEmojis[favorite.category]}</span>
-                        <select value={favorite.category} onChange={(event) => updateFavorite(index, "category", event.target.value)}>
-                          {categories.map((category) => <option key={category} value={category}>{category}</option>)}
-                        </select>
-                        <input value={favorite.value} maxLength={32} onChange={(event) => updateFavorite(index, "value", event.target.value)} placeholder={favorite.category === "Custom" ? "Your own idea" : `A ${favorite.category.toLowerCase()} you love`} />
-                      </label>
-                    ))}
-                  </div>
-                  <button className="button button-primary wide-button" disabled={loading || favorites.some((favorite) => !favorite.value.trim())} onClick={submitFavorites}>
+                  <div className="locked-category"><span>{categoryEmojis[room.category]}</span><div><small>HOST-SELECTED CATEGORY</small><strong>{room.category}</strong></div>{isHost && <span className="host-badge">HOST</span>}</div>
+                  <label className="single-favorite-field"><span>Your favourite {room.category.toLowerCase()}</span><input value={favoriteValue} maxLength={32} onChange={(event) => setFavoriteValue(event.target.value)} placeholder={room.category === "Custom" ? "Type your own favourite" : `Enter a ${room.category.toLowerCase()} you love`} /><small>We’ll make three matching cards from this one pick.</small></label>
+                  <button className="button button-primary wide-button" disabled={loading || !favoriteValue.trim()} onClick={submitFavorites}>
                     {loading ? <LoaderCircle className="spin" size={18} /> : <Check size={18} />}
                     {room.mode === "local" ? "Save & pass device" : "Save my favourites"}
                   </button>
@@ -537,62 +571,88 @@ function App() {
       )}
 
       {screen === "game" && room && (
-        <motion.section className="game-shell active-game-shell" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
-          <div className="game-toolbar">
-            <button className="back-link" onClick={returnHome}><ArrowLeft size={16} /> Leave game</button>
-            <div className="round-pill"><span>ROUND</span><strong>{room.round}</strong></div>
-            <button className="sound-toggle" onClick={() => setSoundOn((enabled) => !enabled)} aria-label={soundOn ? "Mute game sounds" : "Enable game sounds"}>
-              {soundOn ? <Volume2 size={18} /> : <VolumeX size={18} />} <span>{soundOn ? "Sound on" : "Sound off"}</span>
-            </button>
+        <motion.section className="game-arena-shell" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+          <div className="arena-toolbar">
+            <button className="arena-back" onClick={returnHome}><ArrowLeft size={16} /> Leave table</button>
+            <div className="arena-brand"><span>✳</span> SED <small>ROOM {room.code}</small></div>
+            <div className="arena-tools">
+              <span className="arena-round">ROUND <strong>{room.round}</strong></span>
+              <button className="arena-sound" onClick={() => setSoundOn((enabled) => !enabled)} aria-label={soundOn ? "Mute game sounds" : "Enable game sounds"}>
+                {soundOn ? <Volume2 size={17} /> : <VolumeX size={17} />}
+              </button>
+            </div>
           </div>
-          <div className="active-game-heading"><span className="section-kicker">PASS ONE CARD. KEEP YOUR EYES OPEN.</span><h1>Make your move<span className="sed-word">!</span></h1><p>{room.last_event?.message ?? "Collect three identical cards and shout SED!"}</p></div>
-          <div className="game-grid">
-            <section className="game-panel hand-panel">
-              {room.mode === "local" && !privateViewOpen ? (
-                <div className="privacy-screen">
-                  <span className="privacy-lock"><LockKeyhole size={29} /></span>
-                  <span className="section-kicker">PRIVATE HAND</span>
-                  <h2>Pass the device to<br />{currentPlayer?.name ?? "the next player"}</h2>
-                  <p>Make sure nobody else can see the cards.</p>
-                  <button className="button button-primary wide-button" onClick={() => setPrivateViewOpen(true)}><EyeIcon /> Reveal my cards</button>
+
+          <div className="arena-status-line">
+            <span className={`arena-turn-light ${isMyTurn ? "my-turn" : ""}`} />
+            <strong>{isMyTurn ? "YOUR TURN" : `${currentPlayer?.name ?? "Waiting"}’S TURN`}</strong>
+            <span>{room.last_event?.message ?? "Pass one card. Match three. Call SED!"}</span>
+            <span className="arena-direction">{room.direction === "clockwise" ? "↻" : "↺"} {room.direction}</span>
+          </div>
+
+          <div className="arena-table">
+            <div className="arena-table-grain" />
+            {opponents.map((player, index) => {
+              const angle = (-165 + (150 * (index + 1)) / (opponents.length + 1)) * (Math.PI / 180);
+              const left = 50 + Math.cos(angle) * 43;
+              const top = 50 + Math.sin(angle) * 43;
+              const active = player.id === room.current_turn;
+              const rank = room.rankings.find((entry) => entry.player_id === player.id);
+              return (
+                <motion.div
+                  className={`arena-seat ${active ? "seat-active" : ""} ${!player.active ? "seat-finished" : ""}`}
+                  key={player.id}
+                  style={{ left: `${left}%`, top: `${top}%` }}
+                  layout
+                >
+                  <span className="seat-avatar">{player.avatar}{active && <i />}</span>
+                  <span className="seat-name">{player.name}</span>
+                  <span className="seat-cards">{rank ? `PLACE ${rank.position}` : `${player.hand_count} CARDS`}</span>
+                </motion.div>
+              );
+            })}
+
+            <div className="arena-center">
+              <motion.div className="sed-deck" animate={{ y: [0, -3, 0], rotate: [-2, 1, -2] }} transition={{ duration: 4, repeat: Infinity, ease: "easeInOut" }}>
+                <div className="sed-deck-back"><span>✳</span><strong>SED</strong><small>THREE MATCHES</small></div>
+                <span className="deck-count">{room.players.reduce((total, player) => total + player.hand_count, 0)} in play</span>
+              </motion.div>
+              <div className="arena-passing-mark"><span>✦</span><small>THE PASSING<br />CIRCLE</small><span>✦</span></div>
+              {room.rankings.length > 0 && (
+                <div className="arena-finishers">
+                  <Crown size={13} />
+                  {room.rankings.map((rank) => <span key={rank.player_id}>#{rank.position} {rank.name}</span>)}
                 </div>
-              ) : (
-                <>
-                  <div className="panel-heading"><div><span className="section-kicker">YOUR CARDS</span><h2>{room.mode === "local" ? currentPlayer?.name : "Your hand"}</h2></div><span className="pick-count">{room.hand.length} cards</span></div>
-                  {room.mode === "multiplayer" && !isMyTurn && <p className="private-note"><span className="turn-dot" /> {currentPlayer?.name ?? "Another player"} is passing. Your hand stays private.</p>}
-                  <div className="hand-cards">
-                    {room.hand.map((card, index) => <GameCard key={card.id} card={card} index={index} selected={selectedCard === card.id} onSelect={() => setSelectedCard(card.id)} disabled={!isMyTurn} />)}
-                    {room.hand.length === 0 && <p className="empty-hand">No cards left in your hand.</p>}
-                  </div>
-                  <div className="game-actions">
-                    <button className="button button-secondary" disabled={!selectedCard || !isMyTurn} onClick={passCard}><ArrowRight size={18} /> Pass one card</button>
-                    <button className="button button-sed" onClick={callSed}><Sparkles size={18} /> Call SED!</button>
-                  </div>
-                  {!isMyTurn && room.mode === "multiplayer" && <p className="turn-hint">You can call SED whenever you have three matches.</p>}
-                </>
               )}
-            </section>
-            <aside className="game-side">
-              <section className="game-panel table-panel">
-                <div className="panel-heading"><div><span className="section-kicker">AT THE TABLE</span><h2>Players</h2></div><span className="table-status"><i /> {room.direction === "clockwise" ? "Clockwise" : "Anticlockwise"}</span></div>
-                <div className="player-list compact-list">
-                  {room.players.map((player, index) => {
-                    const ranking = room.rankings.find((entry) => entry.player_id === player.id);
-                    const active = player.id === room.current_turn && room.status === "game";
-                    return <div className={`player-row ${active ? "is-turn" : ""}`} key={player.id}>
-                      <span className={`player-avatar avatar-${index % 5}`}>{player.avatar}</span>
-                      <span className="player-name">{player.name}</span>
-                      <span className="player-count">{ranking ? <><Medal size={13} /> #{ranking.position}</> : player.active ? `${player.hand_count} cards` : "Done"}</span>
-                      {active && <span className="turn-indicator">UP</span>}
-                    </div>;
-                  })}
-                </div>
-              </section>
-              {room.rankings.length > 0 && <section className="game-panel mini-rankings"><span className="section-kicker">FINISHERS</span>{room.rankings.map((rank) => <p key={rank.player_id}><Crown size={14} /> <strong>#{rank.position}</strong> {rank.name}</p>)}</section>}
-              <div className="sed-reminder"><span>✳</span><p>Three identical cards?<br /><strong>Call SED to claim your place!</strong></p></div>
-            </aside>
+            </div>
           </div>
-          <div className="game-footer-note"><span className="connection-dot" /> Live table <span>·</span> Room {room.code}</div>
+
+          <section className="hand-dock">
+            {room.mode === "local" && !privateViewOpen ? (
+              <div className="arena-private">
+                <LockKeyhole size={21} />
+                <div><strong>Pass the device to {currentPlayer?.name ?? "the next player"}</strong><span>Keep your cards private from the rest of the crew.</span></div>
+                <button className="button button-primary" onClick={() => setPrivateViewOpen(true)}><EyeIcon /> Reveal hand</button>
+              </div>
+            ) : (
+              <>
+                <div className="hand-dock-heading">
+                  <div><span className="hand-turn-emoji">{room.mode === "local" ? currentPlayer?.avatar : "🃏"}</span><strong>{room.mode === "local" ? currentPlayer?.name : "Your hand"}</strong><small>{room.hand.length} cards · {room.category} deck</small></div>
+                  {room.mode === "multiplayer" && !isMyTurn && <span className="wait-turn-label">Waiting for {currentPlayer?.name ?? "next player"}</span>}
+                </div>
+                <div className="arena-hand-cards">
+                  {room.hand.map((card, index) => <GameCard key={card.id} card={card} index={index} selected={selectedCard === card.id} onSelect={() => setSelectedCard(card.id)} disabled={!isMyTurn} />)}
+                  {room.hand.length === 0 && <p className="empty-hand">No cards left in your hand.</p>}
+                </div>
+                <div className="arena-actions">
+                  <button className="button arena-pass-button" disabled={!selectedCard || !isMyTurn} onClick={passCard}><ArrowRight size={17} /> Pass selected card</button>
+                  <button className="button arena-sed-button" onClick={callSed}><Sparkles size={17} /> Call SED!</button>
+                </div>
+                {!isMyTurn && room.mode === "multiplayer" && <p className="arena-help">You can call SED whenever three matching cards are in your hand.</p>}
+              </>
+            )}
+          </section>
+          <div className="arena-footer"><span><span className="connection-dot" /> LIVE TABLE</span><span>One favourite · Three cards · One SED</span></div>
         </motion.section>
       )}
 

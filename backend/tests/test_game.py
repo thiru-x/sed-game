@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from app import main
 
@@ -41,11 +43,11 @@ def headers(credential: dict) -> dict[str, str]:
 
 def choose_favorites(client: TestClient, code: str, credentials: list[dict], same: bool = False):
     for index, credential in enumerate(credentials):
-        values = ["Mango"] * 3 if same else [f"thing-{index}-{n}" for n in range(3)]
+        value = f"Mango {index}" if same else f"thing-{index}"
         response = client.post(
             f"/api/rooms/{code}/favorites",
             headers=headers(credential),
-            json={"favorites": [{"category": "Fruit", "value": value} for value in values]},
+            json={"favorite": value},
         )
         assert response.status_code == 200
         ready = client.post(f"/api/rooms/{code}/ready", headers=headers(credential), json={"ready": True})
@@ -73,17 +75,119 @@ def test_room_creation_join_limit_and_session_authorization(client: TestClient):
     assert client.get("/api/health").json()["status"] == "ok"
 
 
-def test_favorites_are_exactly_three_and_start_requires_everyone_ready(client: TestClient):
+def test_room_usernames_are_unique_case_insensitively_and_normalize_spaces(client: TestClient):
+    created = client.post("/api/rooms", json={"name": "  Thiru   X  "})
+    code = created.json()["room"]["code"]
+    assert created.json()["room"]["players"][0]["name"] == "Thiru X"
+    duplicate = client.post(f"/api/rooms/{code}/join", json={"name": " thiru x "})
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"] == "Username already taken. Please choose another username."
+    assert client.post(f"/api/rooms/{code}/join", json={"name": "Thiru"}).status_code == 201
+
+
+def test_simultaneous_joins_cannot_claim_the_same_username(client: TestClient):
+    created = client.post("/api/rooms", json={"name": "Host"})
+    code = created.json()["room"]["code"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda name: client.post(
+                    f"/api/rooms/{code}/join", json={"name": name}
+                ),
+                ("  Player   One ", "player one"),
+            )
+        )
+    assert sorted(response.status_code for response in results) == [201, 409]
+
+
+def test_one_favorite_is_required_and_start_requires_everyone_ready(client: TestClient):
     code, credentials = create_players(client)
-    bad = client.post(
+    blank = client.post(
         f"/api/rooms/{code}/favorites",
         headers=headers(credentials[0]),
-        json={"favorites": [{"category": "Fruit", "value": "Mango"}]},
+        json={"favorite": "   "},
     )
-    assert bad.status_code == 422
+    assert blank.status_code == 422
     assert client.post(f"/api/rooms/{code}/start", headers=headers(credentials[0])).status_code == 409
     choose_favorites(client, code, credentials)
     assert client.post(f"/api/rooms/{code}/start", headers=headers(credentials[0])).status_code == 200
+
+
+def test_favorite_is_unique_after_casefold_and_trim_and_can_be_released(client: TestClient):
+    code, credentials = create_players(client)
+    first = client.post(
+        f"/api/rooms/{code}/favorites",
+        headers=headers(credentials[0]),
+        json={"favorite": "  Vijay  "},
+    )
+    assert first.status_code == 200
+    duplicate = client.post(
+        f"/api/rooms/{code}/favorites",
+        headers=headers(credentials[1]),
+        json={"favorite": "vIjAy"},
+    )
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"] == (
+        "This favourite has already been selected. Please choose another!"
+    )
+    assert client.post(
+        f"/api/rooms/{code}/favorites",
+        headers=headers(credentials[1]),
+        json={"favorite": "Peach"},
+    ).status_code == 200
+    removed = client.post(
+        f"/api/rooms/{code}/players/{credentials[1]['player_id']}/remove",
+        headers=headers(credentials[0]),
+    )
+    assert removed.status_code == 200
+    released = client.post(
+        f"/api/rooms/{code}/favorites",
+        headers=headers(credentials[2]),
+        json={"favorite": "pEaCh"},
+    )
+    assert released.status_code == 200
+
+
+def test_simultaneous_favorites_cannot_claim_the_same_value(client: TestClient):
+    code, credentials = create_players(client)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda credential, value: client.post(
+                    f"/api/rooms/{code}/favorites",
+                    headers=headers(credential),
+                    json={"favorite": value},
+                ),
+                credentials[:2],
+                ("Mango", " mango "),
+            )
+        )
+    assert sorted(response.status_code for response in results) == [200, 409]
+
+
+def test_only_host_can_choose_category_and_category_locks_after_start(client: TestClient):
+    code, credentials = create_players(client)
+    other = client.post(
+        f"/api/rooms/{code}/category",
+        headers=headers(credentials[1]),
+        json={"category": "Hero"},
+    )
+    assert other.status_code == 403
+    changed = client.post(
+        f"/api/rooms/{code}/category",
+        headers=headers(credentials[0]),
+        json={"category": "Hero"},
+    )
+    assert changed.status_code == 200
+    assert all(player["has_favorites"] is False for player in changed.json()["room"]["players"])
+    start_game(client, code, credentials)
+    locked = client.post(
+        f"/api/rooms/{code}/category",
+        headers=headers(credentials[0]),
+        json={"category": "Fruit"},
+    )
+    assert locked.status_code == 409
+    assert locked.json()["detail"] == "The category is locked after the game starts."
 
 
 def test_start_rejects_too_few_players(client: TestClient):
@@ -96,14 +200,32 @@ def test_start_rejects_too_few_players(client: TestClient):
 
 def test_start_generates_and_fairly_distributes_all_cards(client: TestClient):
     code, credentials = create_players(client)
+    category = client.post(
+        f"/api/rooms/{code}/category",
+        headers=headers(credentials[0]),
+        json={"category": "Hero"},
+    )
+    assert category.status_code == 200
     room = start_game(client, code, credentials)
     assert sum(player["hand_count"] for player in room["players"]) == 9
     assert [player["hand_count"] for player in room["players"]] == [3, 3, 3]
+    assert room["category"] == "Hero"
+    all_cards = list(main.rooms[code]["cards"].values())
+    assert {
+        (card["category"], card["value"])
+        for card in all_cards
+    } == {("Hero", f"thing-{index}") for index in range(3)}
+    assert sorted(
+        sum(card["value"] == f"thing-{index}" for card in all_cards)
+        for index in range(3)
+    ) == [3, 3, 3]
     authorized = client.get(f"/api/rooms/{code}", headers=headers(credentials[0])).json()["room"]
     other = client.get(f"/api/rooms/{code}", headers=headers(credentials[1])).json()["room"]
     assert len(authorized["hand"]) == 3
+    assert all(card["category"] == "Hero" for card in authorized["hand"])
+    assert all(card["value"] in {"thing-0", "thing-1", "thing-2"} for card in authorized["hand"])
     assert other["hand"][0]["id"] not in {card["id"] for card in authorized["hand"]}
-    assert "favorites" not in authorized["players"][0]
+    assert "favorite" not in authorized["players"][0]
 
 
 def test_passing_is_turn_validated_single_card_and_persisted(client: TestClient):
@@ -162,6 +284,8 @@ def test_invalid_sed_then_three_matches_remove_exactly_three_and_rank_players(cl
 def test_repeated_sed_calls_and_finished_players_are_rejected(client: TestClient):
     code, credentials = create_players(client)
     start_game(client, code, credentials, same=True)
+    for card_id in main.rooms[code]["players"][0]["hand"]:
+        main.rooms[code]["cards"][card_id]["value"] = "Mango 0"
     assert client.post(f"/api/rooms/{code}/sed", headers=headers(credentials[0])).status_code == 200
     assert client.post(f"/api/rooms/{code}/sed", headers=headers(credentials[0])).status_code == 403
 
@@ -246,13 +370,93 @@ def test_websocket_receives_authorized_live_room_updates(client: TestClient):
         assert initial["type"] == "state"
         assert len(initial["state"]["hand"]) == 0
         client.post(
+            f"/api/rooms/{code}/category",
+            headers=headers(credentials[0]),
+            json={"category": "Hero"},
+        )
+        category_update = websocket.receive_json()
+        assert category_update["state"]["category"] == "Hero"
+        client.post(
             f"/api/rooms/{code}/favorites",
             headers=headers(credentials[0]),
-            json={"favorites": [{"category": "Animal", "value": "Tiger"}] * 3},
+            json={"favorite": "Tiger"},
         )
         updated = websocket.receive_json()
         assert updated["type"] == "state"
         assert updated["state"]["players"][0]["has_favorites"] is True
+
+
+def test_host_removal_closes_player_socket_invalidates_token_and_broadcasts(client: TestClient):
+    code, credentials = create_players(client)
+    host_url = f"/api/rooms/{code}/ws?token={credentials[0]['token']}"
+    removed_url = f"/api/rooms/{code}/ws?token={credentials[1]['token']}"
+    survivor_url = f"/api/rooms/{code}/ws?token={credentials[2]['token']}"
+    with client.websocket_connect(host_url) as host_socket:
+        host_socket.receive_json()
+        with client.websocket_connect(removed_url) as removed_socket:
+            removed_socket.receive_json()
+            with client.websocket_connect(survivor_url) as survivor_socket:
+                survivor_socket.receive_json()
+                response = client.post(
+                    f"/api/rooms/{code}/players/{credentials[1]['player_id']}/remove",
+                    headers=headers(credentials[0]),
+                )
+                assert response.status_code == 200
+                assert [p["name"] for p in response.json()["room"]["players"]] == ["Ari", "Cleo"]
+                assert host_socket.receive_json()["state"]["players"] == response.json()["room"]["players"]
+                assert survivor_socket.receive_json()["state"]["players"] == response.json()["room"]["players"]
+                with pytest.raises(WebSocketDisconnect) as disconnect:
+                    removed_socket.receive_json()
+                assert disconnect.value.code == 4403
+    assert client.get(f"/api/rooms/{code}", headers=headers(credentials[1])).status_code == 401
+    with pytest.raises(WebSocketDisconnect) as reconnect:
+        with client.websocket_connect(removed_url):
+            pass
+    assert reconnect.value.code == 4401
+
+
+def test_only_host_can_remove_and_host_cannot_remove_themselves(client: TestClient):
+    code, credentials = create_players(client)
+    not_host = client.post(
+        f"/api/rooms/{code}/players/{credentials[2]['player_id']}/remove",
+        headers=headers(credentials[1]),
+    )
+    assert not_host.status_code == 403
+    self_remove = client.post(
+        f"/api/rooms/{code}/players/{credentials[0]['player_id']}/remove",
+        headers=headers(credentials[0]),
+    )
+    assert self_remove.status_code == 409
+    assert len(main.rooms[code]["players"]) == 3
+
+
+def test_removing_current_player_midgame_discards_their_cards_and_advances_turn(client: TestClient):
+    code, credentials = create_players(client, ("Ari", "Bo", "Cleo", "Dev"))
+    start_game(client, code, credentials)
+    passed_card = client.get(
+        f"/api/rooms/{code}", headers=headers(credentials[0])
+    ).json()["room"]["hand"][0]["id"]
+    assert client.post(
+        f"/api/rooms/{code}/pass",
+        headers=headers(credentials[0]),
+        json={"card_id": passed_card},
+    ).status_code == 200
+    before_cards = len(main.rooms[code]["cards"])
+    removed_count = len(main.rooms[code]["players"][1]["hand"])
+    response = client.post(
+        f"/api/rooms/{code}/players/{credentials[1]['player_id']}/remove",
+        headers=headers(credentials[0]),
+    )
+    assert response.status_code == 200
+    state = response.json()["room"]
+    assert state["status"] == "game"
+    assert state["current_turn"] == credentials[2]["player_id"]
+    assert state["category"] == "Animal"
+    assert len(main.rooms[code]["cards"]) == before_cards - removed_count
+    assert passed_card not in main.rooms[code]["cards"]
+    assert credentials[1]["player_id"] not in main.rooms[code]["round_passers"]
+    persisted = main.RoomStore(main.store.path).all()[0]
+    assert all(player["id"] != credentials[1]["player_id"] for player in persisted["players"])
 
 
 def test_game_state_survives_database_store_reload(client: TestClient):
@@ -264,3 +468,41 @@ def test_game_state_survives_database_store_reload(client: TestClient):
     assert sum(len(player["hand"]) for player in reloaded[0]["players"]) == 9
     assert all("token" not in player for player in reloaded[0]["players"])
     assert all(credential["token"] not in str(reloaded[0]) for credential in credentials)
+
+
+def test_legacy_persisted_rooms_migrate_without_changing_dealt_cards(client: TestClient):
+    legacy = {
+        "code": "OLD22",
+        "mode": "multiplayer",
+        "status": "game",
+        "host_id": "host",
+        "direction": "clockwise",
+        "players": [
+            {
+                "id": "host",
+                "token_hash": "hash",
+                "name": "Ari",
+                "avatar": "🧑",
+                "ready": True,
+                "active": True,
+                "favorites": [
+                    {"category": "Hero", "value": "Vijay"},
+                    {"category": "Fruit", "value": "Mango"},
+                    {"category": "Food", "value": "Pizza"},
+                ],
+                "hand": ["dealt-card"],
+            }
+        ],
+        "cards": {"dealt-card": {"id": "dealt-card", "category": "Fruit", "value": "Mango"}},
+        "current_turn": "host",
+        "round": 1,
+        "rankings": [],
+        "last_event": None,
+    }
+    main.store.save(legacy)
+    migrated = main.RoomStore(main.store.path).all()[0]
+    assert migrated["category"] == "Hero"
+    assert migrated["players"][0]["favorite"] == "Vijay"
+    assert "favorites" not in migrated["players"][0]
+    assert migrated["cards"]["dealt-card"]["value"] == "Mango"
+    assert migrated["players"][0]["hand"] == ["dealt-card"]

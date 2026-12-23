@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +27,7 @@ CARD_EMOJI = {
     "Sports": "⚽",
     "Custom": "✨",
 }
+VALID_CATEGORIES = frozenset(CARD_EMOJI)
 
 
 def utc_now() -> str:
@@ -58,7 +60,8 @@ class RoomStore:
 
     def all(self) -> list[dict]:
         with self.connect() as db:
-            return [json.loads(row["state_json"]) for row in db.execute("SELECT state_json FROM rooms")]
+            stored = [json.loads(row["state_json"]) for row in db.execute("SELECT state_json FROM rooms")]
+        return [normalize_room(room) for room in stored]
 
     def save(self, room: dict) -> None:
         with self.connect() as db:
@@ -70,9 +73,33 @@ class RoomStore:
             )
 
 
+def normalize_room(room: dict) -> dict:
+    """Upgrade persisted room documents while keeping already-dealt hands intact."""
+    host = next((player for player in room["players"] if player["id"] == room["host_id"]), None)
+    old_favorites = host.get("favorites", []) if host else []
+    legacy_category = old_favorites[0].get("category") if old_favorites else None
+    category = room.get("category")
+    room["category"] = category if category in VALID_CATEGORIES else (
+        legacy_category if legacy_category in VALID_CATEGORIES else "Animal"
+    )
+    room.setdefault("round_passers", [])
+    for player in room["players"]:
+        if "favorite" not in player:
+            legacy_favorites = player.pop("favorites", [])
+            player["favorite"] = (
+                str(legacy_favorites[0].get("value", "")).strip()
+                if legacy_favorites
+                else None
+            )
+        else:
+            player.pop("favorites", None)
+    return room
+
+
 store = RoomStore(database_path())
 rooms: dict[str, dict] = {room["code"]: room for room in store.all()}
 connections: dict[str, list[tuple[WebSocket, str]]] = {}
+state_lock = threading.RLock()
 
 app = FastAPI(title="SED API", version="1.0.0")
 origins = [
@@ -114,13 +141,12 @@ class ReadyRequest(BaseModel):
     ready: bool
 
 
-class Favorite(BaseModel):
+class FavoriteRequest(BaseModel):
+    favorite: str = Field(min_length=1, max_length=32)
+
+
+class CategoryRequest(BaseModel):
     category: Literal["Hero", "Fruit", "Colour", "Animal", "Food", "Sports", "Custom"]
-    value: str = Field(min_length=1, max_length=32)
-
-
-class FavoritesRequest(BaseModel):
-    favorites: list[Favorite] = Field(min_length=3, max_length=3)
 
 
 class PassRequest(BaseModel):
@@ -129,6 +155,18 @@ class PassRequest(BaseModel):
 
 class DirectionRequest(BaseModel):
     direction: Literal["clockwise", "anticlockwise"]
+
+
+def normalize_username(value: str) -> str:
+    return " ".join(value.split())
+
+
+def username_key(value: str) -> str:
+    return normalize_username(value).casefold()
+
+
+def favorite_key(value: str) -> str:
+    return value.strip().casefold()
 
 
 def normalized_code(code: str) -> str:
@@ -169,6 +207,7 @@ def public_state(room: dict, player_id: str | None = None) -> dict:
         "code": room["code"],
         "mode": room["mode"],
         "status": room["status"],
+        "category": room["category"],
         "host_id": room["host_id"],
         "direction": room["direction"],
         "players": [
@@ -177,7 +216,7 @@ def public_state(room: dict, player_id: str | None = None) -> dict:
                 "name": p["name"],
                 "avatar": p["avatar"],
                 "ready": p["ready"],
-                "has_favorites": len(p["favorites"]) == 3,
+                "has_favorites": bool(p.get("favorite")),
                 "active": p["active"],
                 "hand_count": len(p["hand"]),
             }
@@ -274,65 +313,73 @@ async def health() -> dict[str, str]:
 
 @app.post("/api/rooms", status_code=201)
 async def create_room(request: CreateRoomRequest) -> dict:
-    name = request.name.strip()
+    name = normalize_username(request.name)
     if not name:
         raise HTTPException(status_code=422, detail="Player name cannot be blank.")
-    code = generate_room_code()
-    token = secrets.token_urlsafe(32)
-    player = {
-        "id": secrets.token_urlsafe(10),
-        "token_hash": hashlib.sha256(token.encode()).hexdigest(),
-        "name": name,
-        "avatar": request.avatar,
-        "ready": False,
-        "active": True,
-        "favorites": [],
-        "hand": [],
-    }
-    room = {
-        "code": code,
-        "mode": request.mode,
-        "status": "lobby",
-        "host_id": player["id"],
-        "direction": "clockwise",
-        "players": [player],
-        "cards": {},
-        "current_turn": None,
-        "round": 0,
-        "round_passers": [],
-        "rankings": [],
-        "last_event": None,
-        "created_at": utc_now(),
-    }
-    rooms[code] = room
-    persist(room)
-    return {"player_id": player["id"], "token": token, "room": public_state(room, player["id"])}
+    with state_lock:
+        code = generate_room_code()
+        token = secrets.token_urlsafe(32)
+        player = {
+            "id": secrets.token_urlsafe(10),
+            "token_hash": hashlib.sha256(token.encode()).hexdigest(),
+            "name": name,
+            "avatar": request.avatar,
+            "ready": False,
+            "active": True,
+            "favorite": None,
+            "hand": [],
+        }
+        room = {
+            "code": code,
+            "mode": request.mode,
+            "status": "lobby",
+            "category": "Animal",
+            "host_id": player["id"],
+            "direction": "clockwise",
+            "players": [player],
+            "cards": {},
+            "current_turn": None,
+            "round": 0,
+            "round_passers": [],
+            "rankings": [],
+            "last_event": None,
+            "created_at": utc_now(),
+        }
+        rooms[code] = room
+        persist(room)
+        return {"player_id": player["id"], "token": token, "room": public_state(room, player["id"])}
 
 
 @app.post("/api/rooms/{code}/join", status_code=201)
 async def join_room(code: str, request: JoinRoomRequest) -> dict:
-    room = find_room(code)
-    if room["status"] != "lobby":
-        raise HTTPException(status_code=409, detail="This game has already started.")
-    if len(room["players"]) >= MAX_PLAYERS:
-        raise HTTPException(status_code=409, detail=f"Rooms can have at most {MAX_PLAYERS} players.")
-    name = request.name.strip()
+    name = normalize_username(request.name)
     if not name:
         raise HTTPException(status_code=422, detail="Player name cannot be blank.")
-    token = secrets.token_urlsafe(32)
-    player = {
-        "id": secrets.token_urlsafe(10),
-        "token_hash": hashlib.sha256(token.encode()).hexdigest(),
-        "name": name,
-        "avatar": request.avatar,
-        "ready": False,
-        "active": True,
-        "favorites": [],
-        "hand": [],
-    }
-    room["players"].append(player)
-    set_event(room, "join", f"{name} joined the table.", player_id=player["id"])
-    persist(room)
+    with state_lock:
+        room = find_room(code)
+        if room["status"] != "lobby":
+            raise HTTPException(status_code=409, detail="This game has already started.")
+        if len(room["players"]) >= MAX_PLAYERS:
+            raise HTTPException(status_code=409, detail=f"Rooms can have at most {MAX_PLAYERS} players.")
+        if any(username_key(player["name"]) == username_key(name) for player in room["players"]):
+            raise HTTPException(
+                status_code=409,
+                detail="Username already taken. Please choose another username.",
+            )
+        token = secrets.token_urlsafe(32)
+        player = {
+            "id": secrets.token_urlsafe(10),
+            "token_hash": hashlib.sha256(token.encode()).hexdigest(),
+            "name": name,
+            "avatar": request.avatar,
+            "ready": False,
+            "active": True,
+            "favorite": None,
+            "hand": [],
+        }
+        room["players"].append(player)
+        set_event(room, "join", f"{name} joined the table.", player_id=player["id"])
+        persist(room)
     await broadcast(room)
     return {"player_id": player["id"], "token": token, "room": public_state(room, player["id"])}
 
@@ -346,18 +393,46 @@ async def get_room(code: str, authorization: str | None = Header(default=None)) 
 
 @app.post("/api/rooms/{code}/favorites")
 async def set_favorites(
-    code: str, request: FavoritesRequest, authorization: str | None = Header(default=None)
+    code: str, request: FavoriteRequest, authorization: str | None = Header(default=None)
 ) -> dict:
-    room = find_room(code)
-    player = authorize(room, authorization)
-    if room["status"] != "lobby":
-        raise HTTPException(status_code=409, detail="Favourites can only be changed in the lobby.")
-    favorites = [{"category": item.category, "value": item.value.strip()} for item in request.favorites]
-    if any(not item["value"] for item in favorites):
-        raise HTTPException(status_code=422, detail="Favourite names cannot be blank.")
-    player["favorites"] = favorites
-    player["ready"] = False
-    persist(room)
+    favorite = request.favorite.strip()
+    if not favorite:
+        raise HTTPException(status_code=422, detail="Favourite cannot be blank.")
+    with state_lock:
+        room = find_room(code)
+        player = authorize(room, authorization)
+        if room["status"] != "lobby":
+            raise HTTPException(status_code=409, detail="Favourites can only be changed in the lobby.")
+        if any(
+            other["id"] != player["id"]
+            and other.get("favorite")
+            and favorite_key(other["favorite"]) == favorite_key(favorite)
+            for other in room["players"]
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="This favourite has already been selected. Please choose another!",
+            )
+        player["favorite"] = favorite
+        player["ready"] = False
+        persist(room)
+    await broadcast(room)
+    return {"room": public_state(room, player["id"])}
+
+
+@app.post("/api/rooms/{code}/category")
+async def set_category(
+    code: str, request: CategoryRequest, authorization: str | None = Header(default=None)
+) -> dict:
+    with state_lock:
+        room = find_room(code)
+        player = authorize(room, authorization)
+        if player["id"] != room["host_id"]:
+            raise HTTPException(status_code=403, detail="Only the host can choose the room category.")
+        if room["status"] != "lobby":
+            raise HTTPException(status_code=409, detail="The category is locked after the game starts.")
+        room["category"] = request.category
+        persist(room)
     await broadcast(room)
     return {"room": public_state(room, player["id"])}
 
@@ -366,15 +441,16 @@ async def set_favorites(
 async def set_ready(
     code: str, request: ReadyRequest, authorization: str | None = Header(default=None)
 ) -> dict:
-    room = find_room(code)
-    player = authorize(room, authorization)
-    if room["status"] != "lobby":
-        raise HTTPException(status_code=409, detail="The lobby is closed.")
-    if request.ready and len(player["favorites"]) != 3:
-        raise HTTPException(status_code=409, detail="Choose exactly three favourites before readying up.")
-    player["ready"] = request.ready
-    set_event(room, "ready", f"{player['name']} is {'ready' if request.ready else 'not ready'}.", player_id=player["id"])
-    persist(room)
+    with state_lock:
+        room = find_room(code)
+        player = authorize(room, authorization)
+        if room["status"] != "lobby":
+            raise HTTPException(status_code=409, detail="The lobby is closed.")
+        if request.ready and not player.get("favorite"):
+            raise HTTPException(status_code=409, detail="Choose one favourite before readying up.")
+        player["ready"] = request.ready
+        set_event(room, "ready", f"{player['name']} is {'ready' if request.ready else 'not ready'}.", player_id=player["id"])
+        persist(room)
     await broadcast(room)
     return {"room": public_state(room, player["id"])}
 
@@ -383,59 +459,62 @@ async def set_ready(
 async def set_direction(
     code: str, request: DirectionRequest, authorization: str | None = Header(default=None)
 ) -> dict:
-    room = find_room(code)
-    player = authorize(room, authorization)
-    if player["id"] != room["host_id"]:
-        raise HTTPException(status_code=403, detail="Only the host can change the passing direction.")
-    if room["status"] != "lobby":
-        raise HTTPException(status_code=409, detail="Passing direction is locked after the game starts.")
-    room["direction"] = request.direction
-    persist(room)
+    with state_lock:
+        room = find_room(code)
+        player = authorize(room, authorization)
+        if player["id"] != room["host_id"]:
+            raise HTTPException(status_code=403, detail="Only the host can change the passing direction.")
+        if room["status"] != "lobby":
+            raise HTTPException(status_code=409, detail="Passing direction is locked after the game starts.")
+        room["direction"] = request.direction
+        persist(room)
     await broadcast(room)
     return {"room": public_state(room, player["id"])}
 
 
 @app.post("/api/rooms/{code}/start")
 async def start_game(code: str, authorization: str | None = Header(default=None)) -> dict:
-    room = find_room(code)
-    player = authorize(room, authorization)
-    if player["id"] != room["host_id"]:
-        raise HTTPException(status_code=403, detail="Only the host can start the game.")
-    if room["status"] != "lobby":
-        raise HTTPException(status_code=409, detail="This game is not in the lobby.")
-    if not MIN_PLAYERS <= len(room["players"]) <= MAX_PLAYERS:
-        raise HTTPException(status_code=409, detail=f"SED needs {MIN_PLAYERS}–{MAX_PLAYERS} players.")
-    if any(not p["ready"] or len(p["favorites"]) != 3 for p in room["players"]):
-        raise HTTPException(status_code=409, detail="Everyone must choose three favourites and be ready.")
-    cards: dict[str, dict] = {}
-    for p in room["players"]:
-        for favorite in p["favorites"]:
-            card_id = secrets.token_urlsafe(12)
-            cards[card_id] = {
-                "id": card_id,
-                "category": favorite["category"],
-                "value": favorite["value"],
-                "emoji": CARD_EMOJI[favorite["category"]],
-                "original_owner": p["id"],
-                "owner": None,
-            }
-    deck = list(cards)
-    secrets.SystemRandom().shuffle(deck)
-    for p in room["players"]:
-        p["hand"] = []
-        p["active"] = True
-    for index, card_id in enumerate(deck):
-        owner = room["players"][index % len(room["players"])]
-        owner["hand"].append(card_id)
-        cards[card_id]["owner"] = owner["id"]
-    room["cards"] = cards
-    room["status"] = "game"
-    room["round"] = 1
-    room["round_passers"] = []
-    room["current_turn"] = room["players"][0]["id"]
-    room["rankings"] = []
-    set_event(room, "start", "The cards are dealt. Let the passing begin!")
-    persist(room)
+    with state_lock:
+        room = find_room(code)
+        player = authorize(room, authorization)
+        if player["id"] != room["host_id"]:
+            raise HTTPException(status_code=403, detail="Only the host can start the game.")
+        if room["status"] != "lobby":
+            raise HTTPException(status_code=409, detail="This game is not in the lobby.")
+        if not MIN_PLAYERS <= len(room["players"]) <= MAX_PLAYERS:
+            raise HTTPException(status_code=409, detail=f"SED needs {MIN_PLAYERS}–{MAX_PLAYERS} players.")
+        if any(not p["ready"] or not p.get("favorite") for p in room["players"]):
+            raise HTTPException(status_code=409, detail="Everyone must choose one favourite and be ready.")
+        cards: dict[str, dict] = {}
+        for p in room["players"]:
+            for _ in range(3):
+                favorite = p["favorite"]
+                card_id = secrets.token_urlsafe(12)
+                cards[card_id] = {
+                    "id": card_id,
+                    "category": room["category"],
+                    "value": favorite,
+                    "emoji": CARD_EMOJI[room["category"]],
+                    "original_owner": p["id"],
+                    "owner": None,
+                }
+        deck = list(cards)
+        secrets.SystemRandom().shuffle(deck)
+        for p in room["players"]:
+            p["hand"] = []
+            p["active"] = True
+        for index, card_id in enumerate(deck):
+            owner = room["players"][index % len(room["players"])]
+            owner["hand"].append(card_id)
+            cards[card_id]["owner"] = owner["id"]
+        room["cards"] = cards
+        room["status"] = "game"
+        room["round"] = 1
+        room["round_passers"] = []
+        room["current_turn"] = room["players"][0]["id"]
+        room["rankings"] = []
+        set_event(room, "start", "The cards are dealt. Let the passing begin!")
+        persist(room)
     await broadcast(room)
     return {"room": public_state(room, player["id"])}
 
@@ -444,106 +523,183 @@ async def start_game(code: str, authorization: str | None = Header(default=None)
 async def pass_card(
     code: str, request: PassRequest, authorization: str | None = Header(default=None)
 ) -> dict:
-    room = find_room(code)
-    player = authorize(room, authorization)
-    if room["status"] != "game":
-        raise HTTPException(status_code=409, detail="There is no active game.")
-    if not player["active"]:
-        raise HTTPException(status_code=403, detail="Finished players cannot pass cards.")
-    if room["current_turn"] != player["id"]:
-        raise HTTPException(status_code=409, detail="Wait for your turn before passing.")
-    if player["id"] in room["round_passers"]:
-        raise HTTPException(status_code=409, detail="You have already passed this round.")
-    if request.card_id not in player["hand"]:
-        raise HTTPException(status_code=403, detail="That card is not in your hand.")
-    recipient = next_active_player(room, player["id"])
-    player["hand"].remove(request.card_id)
-    recipient["hand"].append(request.card_id)
-    room["cards"][request.card_id]["owner"] = recipient["id"]
-    room["round_passers"].append(player["id"])
-    active_ids = [p["id"] for p in active_players(room)]
-    remaining_turns = [pid for pid in active_ids if pid not in room["round_passers"]]
-    if remaining_turns:
-        current_index = active_ids.index(player["id"])
-        step = 1 if room["direction"] == "clockwise" else -1
-        for offset in range(1, len(active_ids) + 1):
-            candidate = active_ids[(current_index + step * offset) % len(active_ids)]
-            if candidate in remaining_turns:
-                room["current_turn"] = candidate
-                break
-    else:
-        room["round_passers"] = []
-        room["round"] += 1
-        room["current_turn"] = next_active_player(room, player["id"])["id"]
-    set_event(room, "pass", f"{player['name']} passed one card to {recipient['name']}.", player_id=player["id"])
-    persist(room)
+    with state_lock:
+        room = find_room(code)
+        player = authorize(room, authorization)
+        if room["status"] != "game":
+            raise HTTPException(status_code=409, detail="There is no active game.")
+        if not player["active"]:
+            raise HTTPException(status_code=403, detail="Finished players cannot pass cards.")
+        if room["current_turn"] != player["id"]:
+            raise HTTPException(status_code=409, detail="Wait for your turn before passing.")
+        if player["id"] in room["round_passers"]:
+            raise HTTPException(status_code=409, detail="You have already passed this round.")
+        if request.card_id not in player["hand"]:
+            raise HTTPException(status_code=403, detail="That card is not in your hand.")
+        recipient = next_active_player(room, player["id"])
+        player["hand"].remove(request.card_id)
+        recipient["hand"].append(request.card_id)
+        room["cards"][request.card_id]["owner"] = recipient["id"]
+        room["round_passers"].append(player["id"])
+        active_ids = [p["id"] for p in active_players(room)]
+        remaining_turns = [pid for pid in active_ids if pid not in room["round_passers"]]
+        if remaining_turns:
+            current_index = active_ids.index(player["id"])
+            step = 1 if room["direction"] == "clockwise" else -1
+            for offset in range(1, len(active_ids) + 1):
+                candidate = active_ids[(current_index + step * offset) % len(active_ids)]
+                if candidate in remaining_turns:
+                    room["current_turn"] = candidate
+                    break
+        else:
+            room["round_passers"] = []
+            room["round"] += 1
+            room["current_turn"] = next_active_player(room, player["id"])["id"]
+        set_event(room, "pass", f"{player['name']} passed one card to {recipient['name']}.", player_id=player["id"])
+        persist(room)
     await broadcast(room)
     return {"room": public_state(room, player["id"])}
 
 
 @app.post("/api/rooms/{code}/sed")
 async def call_sed(code: str, authorization: str | None = Header(default=None)) -> dict:
-    room = find_room(code)
-    player = authorize(room, authorization)
-    if room["status"] != "game":
-        raise HTTPException(status_code=409, detail="There is no active game.")
-    if not player["active"]:
-        raise HTTPException(status_code=403, detail="You have already finished.")
-    counts = Counter(
-        (room["cards"][card_id]["category"], room["cards"][card_id]["value"].casefold())
-        for card_id in player["hand"]
-        if card_id in room["cards"]
-    )
-    matching = next((key for key, count in counts.items() if count >= 3), None)
-    if matching is None:
-        raise HTTPException(status_code=409, detail="No SED yet—collect three identical cards first.")
-    matched_ids: list[str] = []
-    for card_id in player["hand"]:
-        card = room["cards"].get(card_id)
-        if card and (card["category"], card["value"].casefold()) == matching:
-            matched_ids.append(card_id)
-            if len(matched_ids) == 3:
-                break
-    for card_id in matched_ids:
-        player["hand"].remove(card_id)
-        del room["cards"][card_id]
-    player["active"] = False
-    position = len(room["rankings"]) + 1
-    room["rankings"].append({"player_id": player["id"], "name": player["name"], "position": position})
-    room["round_passers"] = [pid for pid in room["round_passers"] if pid != player["id"]]
-    if room["current_turn"] == player["id"]:
-        room["current_turn"] = next_unpassed_turn(room, player["id"])
-    if len(active_players(room)) <= 1:
-        award_last_player(room)
-    if not active_players(room):
-        room["status"] = "finished"
-        room["current_turn"] = None
-    set_event(room, "sed", f"{player['name']} called SED and took place {position}!", player_id=player["id"], position=position)
-    persist(room)
+    with state_lock:
+        room = find_room(code)
+        player = authorize(room, authorization)
+        if room["status"] != "game":
+            raise HTTPException(status_code=409, detail="There is no active game.")
+        if not player["active"]:
+            raise HTTPException(status_code=403, detail="You have already finished.")
+        counts = Counter(
+            (room["cards"][card_id]["category"], room["cards"][card_id]["value"].casefold())
+            for card_id in player["hand"]
+            if card_id in room["cards"]
+        )
+        matching = next((key for key, count in counts.items() if count >= 3), None)
+        if matching is None:
+            raise HTTPException(status_code=409, detail="No SED yet—collect three identical cards first.")
+        matched_ids: list[str] = []
+        for card_id in player["hand"]:
+            card = room["cards"].get(card_id)
+            if card and (card["category"], card["value"].casefold()) == matching:
+                matched_ids.append(card_id)
+                if len(matched_ids) == 3:
+                    break
+        for card_id in matched_ids:
+            player["hand"].remove(card_id)
+            del room["cards"][card_id]
+        player["active"] = False
+        position = len(room["rankings"]) + 1
+        room["rankings"].append({"player_id": player["id"], "name": player["name"], "position": position})
+        room["round_passers"] = [pid for pid in room["round_passers"] if pid != player["id"]]
+        if room["current_turn"] == player["id"]:
+            room["current_turn"] = next_unpassed_turn(room, player["id"])
+        if len(active_players(room)) <= 1:
+            award_last_player(room)
+        if not active_players(room):
+            room["status"] = "finished"
+            room["current_turn"] = None
+        set_event(room, "sed", f"{player['name']} called SED and took place {position}!", player_id=player["id"], position=position)
+        persist(room)
     await broadcast(room)
     return {"room": public_state(room, player["id"])}
 
 
+@app.post("/api/rooms/{code}/players/{player_id}/remove")
+async def remove_player(
+    code: str, player_id: str, authorization: str | None = Header(default=None)
+) -> dict:
+    with state_lock:
+        room = find_room(code)
+        host = authorize(room, authorization)
+        if host["id"] != room["host_id"]:
+            raise HTTPException(status_code=403, detail="Only the host can remove players.")
+        if room["status"] == "finished":
+            raise HTTPException(status_code=409, detail="The finished game cannot be changed.")
+        target = next((member for member in room["players"] if member["id"] == player_id), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Player not found in this room.")
+        if target["id"] == host["id"]:
+            raise HTTPException(status_code=409, detail="The host cannot remove themselves.")
+        if room["status"] == "game" and not target["active"]:
+            raise HTTPException(status_code=409, detail="A player who has finished cannot be removed.")
+
+        old_order = [member["id"] for member in room["players"]]
+        target_index = old_order.index(target["id"])
+        was_current_turn = room["current_turn"] == target["id"]
+        for card_id in target["hand"]:
+            room["cards"].pop(card_id, None)
+        room["players"].remove(target)
+        room["round_passers"] = [
+            passed_id for passed_id in room["round_passers"] if passed_id != target["id"]
+        ]
+
+        if room["status"] == "game":
+            if was_current_turn:
+                active_ids = {member["id"] for member in active_players(room)}
+                eligible = active_ids.difference(room["round_passers"])
+                if not eligible:
+                    room["round_passers"] = []
+                    room["round"] += 1
+                    eligible = active_ids
+                step = 1 if room["direction"] == "clockwise" else -1
+                room["current_turn"] = next(
+                    (
+                        old_order[(target_index + step * offset) % len(old_order)]
+                        for offset in range(1, len(old_order) + 1)
+                        if old_order[(target_index + step * offset) % len(old_order)] in eligible
+                    ),
+                    None,
+                )
+            if len(active_players(room)) == 1:
+                award_last_player(room)
+            elif not active_players(room):
+                room["status"] = "finished"
+                room["current_turn"] = None
+
+        removed_connections = [
+            socket
+            for socket, connected_player_id in connections.get(room["code"], [])
+            if connected_player_id == target["id"]
+        ]
+        connections[room["code"]] = [
+            entry
+            for entry in connections.get(room["code"], [])
+            if entry[1] != target["id"]
+        ]
+        set_event(room, "remove", f"{target['name']} was removed from the room.", player_id=target["id"])
+        persist(room)
+
+    for socket in removed_connections:
+        try:
+            await socket.close(code=4403, reason="Removed from room by host")
+        except (RuntimeError, WebSocketDisconnect, OSError):
+            pass
+    await broadcast(room)
+    return {"room": public_state(room, host["id"])}
+
+
 @app.post("/api/rooms/{code}/reset")
 async def reset_game(code: str, authorization: str | None = Header(default=None)) -> dict:
-    room = find_room(code)
-    player = authorize(room, authorization)
-    if player["id"] != room["host_id"]:
-        raise HTTPException(status_code=403, detail="Only the host can restart this game.")
-    for member in room["players"]:
-        member.update({"ready": False, "active": True, "favorites": [], "hand": []})
-    room.update(
-        {
-            "status": "lobby",
-            "cards": {},
-            "current_turn": None,
-            "round": 0,
-            "round_passers": [],
-            "rankings": [],
-            "last_event": None,
-        }
-    )
-    persist(room)
+    with state_lock:
+        room = find_room(code)
+        player = authorize(room, authorization)
+        if player["id"] != room["host_id"]:
+            raise HTTPException(status_code=403, detail="Only the host can restart this game.")
+        for member in room["players"]:
+            member.update({"ready": False, "active": True, "favorite": None, "hand": []})
+        room.update(
+            {
+                "status": "lobby",
+                "cards": {},
+                "current_turn": None,
+                "round": 0,
+                "round_passers": [],
+                "rankings": [],
+                "last_event": None,
+            }
+        )
+        persist(room)
     await broadcast(room)
     return {"room": public_state(room, player["id"])}
 

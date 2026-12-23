@@ -7,7 +7,6 @@ export type Category =
   | "Sports"
   | "Custom";
 
-export type Favorite = { category: Category; value: string };
 export type Card = { id: string; category: Category; value: string; emoji: string };
 export type Player = {
   id: string;
@@ -23,6 +22,7 @@ export type RoomState = {
   code: string;
   mode: "multiplayer" | "local";
   status: "lobby" | "game" | "finished";
+  category: Category;
   host_id: string;
   direction: "clockwise" | "anticlockwise";
   players: Player[];
@@ -77,8 +77,10 @@ export const api = {
       `/api/rooms/${encodeURIComponent(code)}`,
       token,
     ),
-  favorites: (code: string, token: string, favorites: Favorite[]) =>
-    post<RoomResponse>(`/api/rooms/${encodeURIComponent(code)}/favorites`, token, { favorites }),
+  favorite: (code: string, token: string, favorite: string) =>
+    post<RoomResponse>(`/api/rooms/${encodeURIComponent(code)}/favorites`, token, { favorite }),
+  category: (code: string, token: string, category: Category) =>
+    post<RoomResponse>(`/api/rooms/${encodeURIComponent(code)}/category`, token, { category }),
   ready: (code: string, token: string, ready: boolean) =>
     post<RoomResponse>(`/api/rooms/${encodeURIComponent(code)}/ready`, token, { ready }),
   direction: (code: string, token: string, direction: "clockwise" | "anticlockwise") =>
@@ -93,6 +95,11 @@ export const api = {
     post<RoomResponse>(`/api/rooms/${encodeURIComponent(code)}/sed`, token),
   reset: (code: string, token: string) =>
     post<RoomResponse>(`/api/rooms/${encodeURIComponent(code)}/reset`, token),
+  removePlayer: (code: string, token: string, playerId: string) =>
+    post<RoomResponse>(
+      `/api/rooms/${encodeURIComponent(code)}/players/${encodeURIComponent(playerId)}/remove`,
+      token,
+    ),
 };
 
 export function socketUrl(code: string, token: string): string {
