@@ -4,17 +4,17 @@
 
 **Three Matches. One Tap. First Place!**
 
-SED is a mobile-friendly, live party card game. The host chooses one category for the room; each player chooses one unique favourite, which becomes three matching cards. The server shuffles and deals the cards. Players pass one card on their turn. To call SED, a player's entire hand must contain exactly three cards, all with the same category and favourite value. Pass any extra cards before calling SED.
+SED is a mobile-friendly, live party card game. Each player chooses their own category and one favourite, which becomes three matching cards. The server shuffles and deals the cards. Players pass one card on their turn. To call SED, a player's entire hand must contain exactly three cards, all with the same category and favourite value. Pass any extra cards before calling SED.
 
 ## Features
 
 - Create or join live rooms using short room codes; 3–8 players per game.
 - Hosts can copy a shareable invite URL; opening it launches the join form with the room code prefilled.
 - Host-controlled clockwise or anticlockwise passing, ready status, and live lobby/game updates over WebSockets.
-- Host-selected room category from Hero, Fruit, Colour, Animal, Food, Sports, or Custom.
-- One unique favourite per player, automatically represented by three cards; duplicate favourite values and usernames are rejected case-insensitively.
+- Independent player categories from Hero, Fruit, Colour, Animal, Food, Sports, or Custom.
+- One category-and-favourite selection per player, automatically represented by three cards; duplicate combinations and usernames are rejected case-insensitively.
 - Host-controlled player removal, including WebSocket disconnect and session revocation.
-- Players can leave explicitly; their seat and favourite are released, and the next remaining player becomes host if the host leaves.
+- Players can leave explicitly; their seat and category/favourite selection are released, and the next remaining player becomes host if the host leaves.
 - Server-generated card IDs, cryptographic shuffle, even dealing, private per-player hands, and server-validated turns and SED calls.
 - SQLite persistence, random player session credentials, reconnection snapshots, and same-device pass-and-play with a private-hand screen.
 - Animated results/leaderboard, restart, responsive layouts, and optional synthesized sound effects.
@@ -90,13 +90,13 @@ The database file is created automatically. `.env`, the SQLite file, and Python/
 ## Game/API flow
 
 1. Create a multiplayer room or a same-device room; joiners receive separate random session tokens and case-insensitive unique room usernames.
-2. The host selects the room-wide category. Each player submits one favourite value and readies up. The backend rejects duplicate values after trimming whitespace and case-folding.
-3. The host starts once at least three players are ready. The backend generates three unique cards per favourite, securely shuffles and deals the complete deck as evenly as possible.
+2. Each player selects their own category and one favourite, then readies up. The backend rejects duplicate category-and-favourite combinations after trimming whitespace and case-folding the favourite.
+3. The host starts once at least three players are ready. The backend generates three unique cards for each player's selected combination, securely shuffles and deals the complete deck as evenly as possible.
 4. On each turn, the active player passes exactly one card to the next active player in the selected direction. A player may call SED only when their entire hand contains exactly three cards with the same category and favourite value; extra cards must be passed away first.
 5. A valid call removes exactly three matching cards and awards a position. Once one player remains, they take the last place and the game ends.
 6. `/api/rooms/{code}/ws?token=...` sends public room state plus only the authenticated connection's own hand. A reconnect sends a fresh snapshot; the UI also refreshes the session over REST.
 
-Important routes are `POST /api/rooms`, `POST /api/rooms/{code}/join`, `GET /api/rooms/{code}`, `POST /category`, `/favorites`, `/ready`, `/direction`, `/start`, `/pass`, `/sed`, `/players/{player_id}/remove`, `/leave`, and `/reset`. Mutating requests use `Authorization: Bearer <player-token>`. Category selection and removal are host-only. Removing or leaving revokes that player's session and favourite, discards remaining cards during an active game, closes their live sockets, and broadcasts the updated room. When a multiplayer host leaves, the next remaining player in room order becomes host. Leaving a same-device room as its host ends the room for everyone.
+Important routes are `POST /api/rooms`, `POST /api/rooms/{code}/join`, `GET /api/rooms/{code}`, `POST /category`, `/favorites`, `/ready`, `/direction`, `/start`, `/pass`, `/sed`, `/players/{player_id}/remove`, `/leave`, and `/reset`. Mutating requests use `Authorization: Bearer <player-token>`. Each player controls only their own category and favourite; changing a category or favourite is restricted to the lobby. Passing direction, game start, and player removal remain host-controlled. Removing or leaving revokes that player's session and selection, discards remaining cards during an active game, closes their live sockets, and broadcasts the updated room. When a multiplayer host leaves, the next remaining player in room order becomes host. Leaving a same-device room as its host ends the room for everyone.
 
 ## Deployment preparation
 

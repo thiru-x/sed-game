@@ -14,6 +14,8 @@ export type Player = {
   avatar: string;
   ready: boolean;
   has_favorites: boolean;
+  category?: Category | null;
+  favorite?: string | null;
   active: boolean;
   hand_count: number;
 };
@@ -77,8 +79,8 @@ export const api = {
       `/api/rooms/${encodeURIComponent(code)}`,
       token,
     ),
-  favorite: (code: string, token: string, favorite: string) =>
-    post<RoomResponse>(`/api/rooms/${encodeURIComponent(code)}/favorites`, token, { favorite }),
+  favorite: (code: string, token: string, category: Category, favorite: string) =>
+    post<RoomResponse>(`/api/rooms/${encodeURIComponent(code)}/favorites`, token, { category, favorite }),
   category: (code: string, token: string, category: Category) =>
     post<RoomResponse>(`/api/rooms/${encodeURIComponent(code)}/category`, token, { category }),
   ready: (code: string, token: string, ready: boolean) =>

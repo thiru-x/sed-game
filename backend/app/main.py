@@ -28,6 +28,7 @@ CARD_EMOJI = {
     "Custom": "✨",
 }
 VALID_CATEGORIES = frozenset(CARD_EMOJI)
+Category = Literal["Hero", "Fruit", "Colour", "Animal", "Food", "Sports", "Custom"]
 
 
 def utc_now() -> str:
@@ -96,7 +97,13 @@ def normalize_room(room: dict) -> dict:
                 else None
             )
         else:
-            player.pop("favorites", None)
+            legacy_favorites = player.pop("favorites", [])
+        if player.get("category") not in VALID_CATEGORIES:
+            legacy_category = legacy_favorites[0].get("category") if legacy_favorites else None
+            if legacy_category in VALID_CATEGORIES:
+                player["category"] = legacy_category
+            else:
+                player["category"] = room["category"] if player.get("favorite") else None
     return room
 
 
@@ -147,10 +154,11 @@ class ReadyRequest(BaseModel):
 
 class FavoriteRequest(BaseModel):
     favorite: str = Field(min_length=1, max_length=32)
+    category: Category | None = None
 
 
 class CategoryRequest(BaseModel):
-    category: Literal["Hero", "Fruit", "Colour", "Animal", "Food", "Sports", "Custom"]
+    category: Category
 
 
 class PassRequest(BaseModel):
@@ -171,6 +179,16 @@ def username_key(value: str) -> str:
 
 def favorite_key(value: str) -> str:
     return value.strip().casefold()
+
+
+def selection_exists(room: dict, player_id: str, category: str, favorite: str) -> bool:
+    return any(
+        other["id"] != player_id
+        and other.get("category") == category
+        and other.get("favorite")
+        and favorite_key(other["favorite"]) == favorite_key(favorite)
+        for other in room["players"]
+    )
 
 
 def normalized_code(code: str) -> str:
@@ -196,6 +214,7 @@ def authorize(room: dict, authorization: str | None) -> dict:
 def public_state(room: dict, player_id: str | None = None) -> dict:
     player = next((p for p in room["players"] if p["id"] == player_id), None)
     private_hand = []
+    public_players = []
     if player:
         private_hand = [
             {
@@ -207,6 +226,21 @@ def public_state(room: dict, player_id: str | None = None) -> dict:
             for card_id in player["hand"]
             if card_id in room["cards"]
         ]
+    for member in room["players"]:
+        public_player = {
+            "id": member["id"],
+            "name": member["name"],
+            "avatar": member["avatar"],
+            "ready": member["ready"],
+            "has_favorites": bool(member.get("favorite") and member.get("category")),
+            "active": member["active"],
+            "hand_count": len(member["hand"]),
+        }
+        if room["status"] == "lobby":
+            public_player.update(
+                {"category": member.get("category"), "favorite": member.get("favorite")}
+            )
+        public_players.append(public_player)
     return {
         "code": room["code"],
         "mode": room["mode"],
@@ -214,18 +248,7 @@ def public_state(room: dict, player_id: str | None = None) -> dict:
         "category": room["category"],
         "host_id": room["host_id"],
         "direction": room["direction"],
-        "players": [
-            {
-                "id": p["id"],
-                "name": p["name"],
-                "avatar": p["avatar"],
-                "ready": p["ready"],
-                "has_favorites": bool(p.get("favorite")),
-                "active": p["active"],
-                "hand_count": len(p["hand"]),
-            }
-            for p in room["players"]
-        ],
+        "players": public_players,
         "current_turn": room["current_turn"],
         "round": room["round"],
         "rankings": room["rankings"],
@@ -393,6 +416,7 @@ async def create_room(request: CreateRoomRequest) -> dict:
             "ready": False,
             "active": True,
             "favorite": None,
+            "category": None,
             "hand": [],
         }
         room = {
@@ -441,6 +465,7 @@ async def join_room(code: str, request: JoinRoomRequest) -> dict:
             "ready": False,
             "active": True,
             "favorite": None,
+            "category": None,
             "hand": [],
         }
         room["players"].append(player)
@@ -469,18 +494,23 @@ async def set_favorites(
         player = authorize(room, authorization)
         if room["status"] != "lobby":
             raise HTTPException(status_code=409, detail="Favourites can only be changed in the lobby.")
-        if any(
-            other["id"] != player["id"]
-            and other.get("favorite")
-            and favorite_key(other["favorite"]) == favorite_key(favorite)
-            for other in room["players"]
-        ):
+        category = request.category or player.get("category")
+        if category is None:
+            raise HTTPException(status_code=409, detail="Choose your category before choosing a favourite.")
+        if selection_exists(room, player["id"], category, favorite):
             raise HTTPException(
                 status_code=409,
-                detail="This favourite has already been selected. Please choose another!",
+                detail="This category and favourite combination is already selected. Please choose another!",
             )
+        player["category"] = category
         player["favorite"] = favorite
         player["ready"] = False
+        set_event(
+            room,
+            "selection",
+            f"{player['name']} chose {category} · {favorite}.",
+            player_id=player["id"],
+        )
         persist(room)
     await broadcast(room)
     return {"room": public_state(room, player["id"])}
@@ -493,11 +523,23 @@ async def set_category(
     with state_lock:
         room = find_room(code)
         player = authorize(room, authorization)
-        if player["id"] != room["host_id"]:
-            raise HTTPException(status_code=403, detail="Only the host can choose the room category.")
         if room["status"] != "lobby":
             raise HTTPException(status_code=409, detail="The category is locked after the game starts.")
-        room["category"] = request.category
+        favorite = player.get("favorite")
+        if favorite and selection_exists(room, player["id"], request.category, favorite):
+            raise HTTPException(
+                status_code=409,
+                detail="This category and favourite combination is already selected. Please choose another!",
+            )
+        if player.get("category") != request.category:
+            player["category"] = request.category
+            player["ready"] = False
+        set_event(
+            room,
+            "selection",
+            f"{player['name']} chose the {request.category} category.",
+            player_id=player["id"],
+        )
         persist(room)
     await broadcast(room)
     return {"room": public_state(room, player["id"])}
@@ -512,8 +554,8 @@ async def set_ready(
         player = authorize(room, authorization)
         if room["status"] != "lobby":
             raise HTTPException(status_code=409, detail="The lobby is closed.")
-        if request.ready and not player.get("favorite"):
-            raise HTTPException(status_code=409, detail="Choose one favourite before readying up.")
+        if request.ready and (not player.get("favorite") or not player.get("category")):
+            raise HTTPException(status_code=409, detail="Choose a category and favourite before readying up.")
         player["ready"] = request.ready
         set_event(room, "ready", f"{player['name']} is {'ready' if request.ready else 'not ready'}.", player_id=player["id"])
         persist(room)
@@ -549,8 +591,8 @@ async def start_game(code: str, authorization: str | None = Header(default=None)
             raise HTTPException(status_code=409, detail="This game is not in the lobby.")
         if not MIN_PLAYERS <= len(room["players"]) <= MAX_PLAYERS:
             raise HTTPException(status_code=409, detail=f"SED needs {MIN_PLAYERS}–{MAX_PLAYERS} players.")
-        if any(not p["ready"] or not p.get("favorite") for p in room["players"]):
-            raise HTTPException(status_code=409, detail="Everyone must choose one favourite and be ready.")
+        if any(not p["ready"] or not p.get("favorite") or not p.get("category") for p in room["players"]):
+            raise HTTPException(status_code=409, detail="Everyone must choose a category and favourite and be ready.")
         cards: dict[str, dict] = {}
         for p in room["players"]:
             for _ in range(3):
@@ -558,9 +600,9 @@ async def start_game(code: str, authorization: str | None = Header(default=None)
                 card_id = secrets.token_urlsafe(12)
                 cards[card_id] = {
                     "id": card_id,
-                    "category": room["category"],
+                    "category": p["category"],
                     "value": favorite,
-                    "emoji": CARD_EMOJI[room["category"]],
+                    "emoji": CARD_EMOJI[p["category"]],
                     "original_owner": p["id"],
                     "owner": None,
                 }
@@ -814,7 +856,7 @@ async def reset_game(code: str, authorization: str | None = Header(default=None)
         if player["id"] != room["host_id"]:
             raise HTTPException(status_code=403, detail="Only the host can restart this game.")
         for member in room["players"]:
-            member.update({"ready": False, "active": True, "favorite": None, "hand": []})
+            member.update({"ready": False, "active": True, "favorite": None, "category": None, "hand": []})
         room.update(
             {
                 "status": "lobby",
