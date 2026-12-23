@@ -72,6 +72,10 @@ class RoomStore:
                 (room["code"], json.dumps(room, separators=(",", ":")), utc_now()),
             )
 
+    def delete(self, code: str) -> None:
+        with self.connect() as db:
+            db.execute("DELETE FROM rooms WHERE code = ?", (code,))
+
 
 def normalize_room(room: dict) -> dict:
     """Upgrade persisted room documents while keeping already-dealt hands intact."""
@@ -251,6 +255,68 @@ def award_last_player(room: dict) -> None:
         set_event(room, "finish", f"{last['name']} takes the final place!", player_id=last["id"])
         room["status"] = "finished"
         room["current_turn"] = None
+
+
+def remove_room_player(room: dict, target: dict, event_type: str) -> None:
+    old_order = [member["id"] for member in room["players"]]
+    target_index = old_order.index(target["id"])
+    was_current_turn = room["current_turn"] == target["id"]
+    for card_id in target["hand"]:
+        room["cards"].pop(card_id, None)
+    room["players"].remove(target)
+    room["round_passers"] = [
+        passed_id for passed_id in room["round_passers"] if passed_id != target["id"]
+    ]
+
+    if room["status"] == "game" and target["active"]:
+        if was_current_turn:
+            active_ids = {member["id"] for member in active_players(room)}
+            eligible = active_ids.difference(room["round_passers"])
+            if not eligible and active_ids:
+                room["round_passers"] = []
+                room["round"] += 1
+                eligible = active_ids
+            step = 1 if room["direction"] == "clockwise" else -1
+            room["current_turn"] = next(
+                (
+                    old_order[(target_index + step * offset) % len(old_order)]
+                    for offset in range(1, len(old_order) + 1)
+                    if old_order[(target_index + step * offset) % len(old_order)] in eligible
+                ),
+                None,
+            )
+        if len(active_players(room)) == 1:
+            award_last_player(room)
+        elif not active_players(room):
+            room["status"] = "finished"
+            room["current_turn"] = None
+
+    message = (
+        f"{target['name']} left the room."
+        if event_type == "leave"
+        else f"{target['name']} was removed from the room."
+    )
+    set_event(room, event_type, message, player_id=target["id"])
+
+
+def detach_player_sockets(code: str, player_id: str) -> list[WebSocket]:
+    removed = [
+        socket
+        for socket, connected_player_id in connections.get(code, [])
+        if connected_player_id == player_id
+    ]
+    connections[code] = [
+        entry for entry in connections.get(code, []) if entry[1] != player_id
+    ]
+    return removed
+
+
+async def close_player_sockets(sockets: list[WebSocket], close_code: int, reason: str) -> None:
+    for socket in sockets:
+        try:
+            await socket.close(code=close_code, reason=reason)
+        except (RuntimeError, WebSocketDisconnect, OSError):
+            pass
 
 
 def next_active_player(room: dict, player_id: str) -> dict:
@@ -677,6 +743,54 @@ async def remove_player(
             pass
     await broadcast(room)
     return {"room": public_state(room, host["id"])}
+
+
+@app.post("/api/rooms/{code}/leave")
+async def leave_room(code: str, authorization: str | None = Header(default=None)) -> dict:
+    should_broadcast = False
+    with state_lock:
+        room = find_room(code)
+        player = authorize(room, authorization)
+        player_id = player["id"]
+        if room["mode"] == "local":
+            if player_id != room["host_id"]:
+                raise HTTPException(
+                    status_code=403,
+                    detail="The host must end a same-device game for everyone.",
+                )
+            removed_connections = [
+                socket for socket, _ in connections.pop(code, [])
+            ]
+            rooms.pop(code, None)
+            store.delete(code)
+            next_host_id = None
+        else:
+            player_name = player["name"]
+            was_host = player_id == room["host_id"]
+            remove_room_player(room, player, "leave")
+            removed_connections = detach_player_sockets(code, player_id)
+            if not room["players"]:
+                rooms.pop(code, None)
+                store.delete(code)
+                removed_connections.extend(socket for socket, _ in connections.pop(code, []))
+                next_host_id = None
+            else:
+                next_host_id = room["host_id"]
+            if was_host and room["players"]:
+                room["host_id"] = room["players"][0]["id"]
+                next_host_name = room["players"][0]["name"]
+                room["last_event"]["message"] = (
+                    f"{player_name} left the room. {next_host_name} is now the host."
+                )
+                next_host_id = room["host_id"]
+            if room["players"]:
+                persist(room)
+                should_broadcast = True
+
+    await close_player_sockets(removed_connections, 4402, "Player left the room")
+    if should_broadcast:
+        await broadcast(room)
+    return {"left": True, "host_id": next_host_id}
 
 
 @app.post("/api/rooms/{code}/reset")

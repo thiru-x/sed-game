@@ -100,6 +100,11 @@ export const api = {
       `/api/rooms/${encodeURIComponent(code)}/players/${encodeURIComponent(playerId)}/remove`,
       token,
     ),
+  leave: (code: string, token: string) =>
+    post<{ left: boolean; host_id: string | null }>(
+      `/api/rooms/${encodeURIComponent(code)}/leave`,
+      token,
+    ),
 };
 
 export function socketUrl(code: string, token: string): string {

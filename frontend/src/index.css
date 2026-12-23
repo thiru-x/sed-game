@@ -1923,6 +1923,46 @@ body:has(.game-arena-shell) {
   font-weight: 700;
 }
 
+.room-invite-tools {
+  display: grid;
+  width: min(220px, 32%);
+  flex: 0 0 auto;
+  gap: 8px;
+}
+
+.room-invite-tools .room-code-card {
+  width: 100%;
+}
+
+.invite-link-button {
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 13px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 13px;
+  color: white;
+  background: linear-gradient(135deg, #f16b59, #dd4a43);
+  box-shadow: 0 7px 16px rgba(211, 77, 65, 0.18);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 800;
+  transition: transform 160ms ease, box-shadow 160ms ease;
+}
+
+.invite-link-button:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 10px 20px rgba(211, 77, 65, 0.25);
+}
+
+.invite-link-button:focus-visible {
+  outline: 3px solid rgba(241, 107, 89, 0.32);
+  outline-offset: 3px;
+}
+
 .lobby-grid,
 .game-grid {
   display: grid;
@@ -2857,6 +2897,10 @@ body:has(.game-arena-shell) {
     flex-direction: row;
     justify-content: space-between;
     padding: 10px 13px;
+  }
+
+  .room-invite-tools {
+    width: 100%;
   }
 
   .room-code-card strong {

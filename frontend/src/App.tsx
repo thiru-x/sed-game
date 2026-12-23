@@ -12,6 +12,7 @@ import {
   Gamepad2,
   Heart,
   LoaderCircle,
+  Link2,
   LockKeyhole,
   RotateCcw,
   Sparkles,
@@ -57,6 +58,7 @@ function App() {
   const [connection, setConnection] = useState<"connected" | "reconnecting">("connected");
   const [soundOn, setSoundOn] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [inviteCopied, setInviteCopied] = useState(false);
   const priorTurn = useRef<string | null>(null);
   const audioContext = useRef<AudioContext | null>(null);
 
@@ -80,13 +82,13 @@ function App() {
     setScreen(nextRoom.status === "lobby" ? "lobby" : nextRoom.status === "game" ? "game" : "results");
   }
 
-  function handleRemovedSession() {
+  function handleRemovedSession(message = "The host removed you from this room.") {
     sessionStorage.removeItem("sed-session");
     setRoom(null);
     setRoomCode("");
     setCredentials([]);
     setScreen("home");
-    setError("The host removed you from this room.");
+    setError(message);
   }
 
   function playSound(kind: "pass" | "win") {
@@ -131,6 +133,21 @@ function App() {
   }, []);
 
   useEffect(() => {
+    const inviteUrl = new URL(window.location.href);
+    const inviteCode = inviteUrl.searchParams.get("room")?.trim();
+    if (!inviteCode) return;
+
+    setJoinCode(inviteCode.toUpperCase());
+    setDialog("join");
+    inviteUrl.searchParams.delete("room");
+    window.history.replaceState(
+      window.history.state,
+      "",
+      `${inviteUrl.pathname}${inviteUrl.search}${inviteUrl.hash}`,
+    );
+  }, []);
+
+  useEffect(() => {
     if (!room || !roomCode || !currentCredential || screen === "home") return;
     let stopped = false;
     let reconnectTimer: number | undefined;
@@ -162,6 +179,10 @@ function App() {
         if (stopped) return;
         if (event.code === 4403 || event.code === 4401) {
           handleRemovedSession();
+          return;
+        }
+        if (event.code === 4402) {
+          handleRemovedSession("This player session has left the room.");
           return;
         }
         setConnection("reconnecting");
@@ -385,11 +406,52 @@ function App() {
     }
   }
 
-  function returnHome() {
+  async function copyInviteLink() {
+    const inviteUrl = new URL(window.location.href);
+    inviteUrl.searchParams.set("room", roomCode);
+    inviteUrl.hash = "";
+    const inviteLink = inviteUrl.toString();
+    try {
+      await navigator.clipboard.writeText(inviteLink);
+      setInviteCopied(true);
+      window.setTimeout(() => setInviteCopied(false), 2200);
+    } catch {
+      setError(`Clipboard access is unavailable. Share this invite link: ${inviteLink}`);
+    }
+  }
+
+  async function returnHome() {
+    if (room && credentials.length > 0) {
+      const successor = room.players.find((player) => player.id !== room.host_id);
+      const confirmation = room.mode === "local"
+        ? "End this same-device game for everyone and return home?"
+        : currentCredential?.player_id === room.host_id && successor
+          ? `Leave this room? ${successor.name} will become the host and your seat will be released.`
+          : "Leave this room? Your seat and favourite will be released.";
+      if (!window.confirm(confirmation)) return;
+
+      const exitCredential = room.mode === "local"
+        ? credentials.find((entry) => entry.player_id === room.host_id)
+        : currentCredential;
+      if (!exitCredential) {
+        setError("Could not find the session needed to leave this room.");
+        return;
+      }
+
+      setLoading(true);
+      try {
+        await api.leave(roomCode, exitCredential.token);
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : "Could not leave this room.");
+        setLoading(false);
+        return;
+      }
+      setLoading(false);
+    }
     sessionStorage.removeItem("sed-session");
     setRoom(null);
-    setCredentials([]);
     setRoomCode("");
+    setCredentials([]);
     setScreen("home");
     setError("");
   }
@@ -407,7 +469,7 @@ function App() {
   return (
     <main className="page-shell">
       <header className="topbar">
-        <button className="wordmark" onClick={returnHome} aria-label="SED home">
+        <button className="wordmark" onClick={returnHome} disabled={loading} aria-label="SED home">
           <span className="wordmark-icon" aria-hidden="true">✳</span>
           <span>sed<span className="wordmark-period">.</span></span>
         </button>
@@ -488,12 +550,20 @@ function App() {
 
       {screen === "lobby" && room && (
         <motion.section className="game-shell lobby-shell" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }}>
-          <button className="back-link" onClick={returnHome}><ArrowLeft size={16} /> Leave room</button>
+          <button className="back-link" onClick={returnHome} disabled={loading}><ArrowLeft size={16} /> Leave room</button>
           <div className="lobby-heading">
             <div><span className="section-kicker">THE TABLE IS OPEN</span><h1>Game night<span className="sed-word">!</span></h1><p>The host picks a category. Choose one favourite, get three cards, and get ready to pass.</p></div>
-            <button className="room-code-card" onClick={copyRoomCode} aria-label="Copy room code">
-              <span>ROOM CODE</span><strong>{room.code}</strong><small>{copied ? <><Check size={12} /> Copied</> : <><Copy size={12} /> Tap to copy</>}</small>
-            </button>
+            <div className="room-invite-tools">
+              <button className="room-code-card" onClick={copyRoomCode} aria-label="Copy room code">
+                <span>ROOM CODE</span><strong>{room.code}</strong><small>{copied ? <><Check size={12} /> Copied</> : <><Copy size={12} /> Tap to copy</>}</small>
+              </button>
+              {isHost && room.mode === "multiplayer" && (
+                <button className="invite-link-button" onClick={copyInviteLink}>
+                  {inviteCopied ? <Check size={15} /> : <Link2 size={15} />}
+                  {inviteCopied ? "Invite link copied" : "Copy invite link"}
+                </button>
+              )}
+            </div>
           </div>
           <div className="lobby-grid">
             <section className="game-panel player-panel">
@@ -573,7 +643,7 @@ function App() {
       {screen === "game" && room && (
         <motion.section className="game-arena-shell" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
           <div className="arena-toolbar">
-            <button className="arena-back" onClick={returnHome}><ArrowLeft size={16} /> Leave table</button>
+            <button className="arena-back" onClick={returnHome} disabled={loading}><ArrowLeft size={16} /> Leave table</button>
             <div className="arena-brand"><span>✳</span> SED <small>ROOM {room.code}</small></div>
             <div className="arena-tools">
               <span className="arena-round">ROUND <strong>{room.round}</strong></span>

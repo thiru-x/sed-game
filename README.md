@@ -9,10 +9,12 @@ SED is a mobile-friendly, live party card game. The host chooses one category fo
 ## Features
 
 - Create or join live rooms using short room codes; 3–8 players per game.
+- Hosts can copy a shareable invite URL; opening it launches the join form with the room code prefilled.
 - Host-controlled clockwise or anticlockwise passing, ready status, and live lobby/game updates over WebSockets.
 - Host-selected room category from Hero, Fruit, Colour, Animal, Food, Sports, or Custom.
 - One unique favourite per player, automatically represented by three cards; duplicate favourite values and usernames are rejected case-insensitively.
 - Host-controlled player removal, including WebSocket disconnect and session revocation.
+- Players can leave explicitly; their seat and favourite are released, and the next remaining player becomes host if the host leaves.
 - Server-generated card IDs, cryptographic shuffle, even dealing, private per-player hands, and server-validated turns and SED calls.
 - SQLite persistence, random player session credentials, reconnection snapshots, and same-device pass-and-play with a private-hand screen.
 - Animated results/leaderboard, restart, responsive layouts, and optional synthesized sound effects.
@@ -94,7 +96,7 @@ The database file is created automatically. `.env`, the SQLite file, and Python/
 5. A valid call removes exactly three matching cards and awards a position. Once one player remains, they take the last place and the game ends.
 6. `/api/rooms/{code}/ws?token=...` sends public room state plus only the authenticated connection's own hand. A reconnect sends a fresh snapshot; the UI also refreshes the session over REST.
 
-Important routes are `POST /api/rooms`, `POST /api/rooms/{code}/join`, `GET /api/rooms/{code}`, `POST /category`, `/favorites`, `/ready`, `/direction`, `/start`, `/pass`, `/sed`, `/players/{player_id}/remove`, and `/reset`. Mutating requests use `Authorization: Bearer <player-token>`. Category selection and removal are host-only. Removing a player revokes the session by removing its player record, discards that player's remaining cards during an active game, closes their live sockets, and broadcasts the updated room to remaining players.
+Important routes are `POST /api/rooms`, `POST /api/rooms/{code}/join`, `GET /api/rooms/{code}`, `POST /category`, `/favorites`, `/ready`, `/direction`, `/start`, `/pass`, `/sed`, `/players/{player_id}/remove`, `/leave`, and `/reset`. Mutating requests use `Authorization: Bearer <player-token>`. Category selection and removal are host-only. Removing or leaving revokes that player's session and favourite, discards remaining cards during an active game, closes their live sockets, and broadcasts the updated room. When a multiplayer host leaves, the next remaining player in room order becomes host. Leaving a same-device room as its host ends the room for everyone.
 
 ## Deployment preparation
 

@@ -430,6 +430,83 @@ def test_only_host_can_remove_and_host_cannot_remove_themselves(client: TestClie
     assert len(main.rooms[code]["players"]) == 3
 
 
+def test_host_can_leave_favorite_is_released_and_host_transfers(client: TestClient):
+    code, credentials = create_players(client)
+    assert client.post(
+        f"/api/rooms/{code}/favorites",
+        headers=headers(credentials[0]),
+        json={"favorite": "  Vijay  "},
+    ).status_code == 200
+
+    host_url = f"/api/rooms/{code}/ws?token={credentials[0]['token']}"
+    successor_url = f"/api/rooms/{code}/ws?token={credentials[1]['token']}"
+    with client.websocket_connect(host_url) as host_socket:
+        host_socket.receive_json()
+        with client.websocket_connect(successor_url) as successor_socket:
+            successor_socket.receive_json()
+            left = client.post(f"/api/rooms/{code}/leave", headers=headers(credentials[0]))
+            assert left.status_code == 200
+            assert left.json() == {"left": True, "host_id": credentials[1]["player_id"]}
+            updated_state = successor_socket.receive_json()["state"]
+            assert updated_state["host_id"] == credentials[1]["player_id"]
+            with pytest.raises(WebSocketDisconnect) as disconnect:
+                host_socket.receive_json()
+            assert disconnect.value.code == 4402
+    assert main.rooms[code]["host_id"] == credentials[1]["player_id"]
+    assert client.get(f"/api/rooms/{code}", headers=headers(credentials[0])).status_code == 401
+
+    returned = client.post(f"/api/rooms/{code}/join", json={"name": "Ari"})
+    assert returned.status_code == 201
+    reclaimed = client.post(
+        f"/api/rooms/{code}/favorites",
+        headers=headers(returned.json()),
+        json={"favorite": "vijay"},
+    )
+    assert reclaimed.status_code == 200
+    category = client.post(
+        f"/api/rooms/{code}/category",
+        headers=headers(credentials[1]),
+        json={"category": "Hero"},
+    )
+    assert category.status_code == 200
+
+
+def test_player_can_leave_during_game_and_room_deletes_when_empty(client: TestClient):
+    code, credentials = create_players(client, ("Ari", "Bo", "Cleo", "Dev"))
+    game = start_game(client, code, credentials)
+    target_id = game["current_turn"]
+    target = next(credential for credential in credentials if credential["player_id"] == target_id)
+    target_cards = set(main.rooms[code]["players"][
+        next(index for index, member in enumerate(main.rooms[code]["players"]) if member["id"] == target_id)
+    ]["hand"])
+
+    left = client.post(f"/api/rooms/{code}/leave", headers=headers(target))
+    assert left.status_code == 200
+    assert target_id not in {player["id"] for player in main.rooms[code]["players"]}
+    assert not (target_cards & main.rooms[code]["cards"].keys())
+    assert client.get(f"/api/rooms/{code}", headers=headers(target)).status_code == 401
+
+    for credential in credentials:
+        if credential["player_id"] in {player["id"] for player in main.rooms[code]["players"]}:
+            response = client.post(f"/api/rooms/{code}/leave", headers=headers(credential))
+            assert response.status_code == 200
+    assert code not in main.rooms
+    assert main.store.all() == []
+    assert client.get(f"/api/rooms/{code}", headers=headers(credentials[1])).status_code == 404
+
+
+def test_same_device_host_ends_room_and_other_local_players_cannot_end_it(client: TestClient):
+    code, credentials = create_players(client, mode="local")
+    non_host = client.post(f"/api/rooms/{code}/leave", headers=headers(credentials[1]))
+    assert non_host.status_code == 403
+
+    ended = client.post(f"/api/rooms/{code}/leave", headers=headers(credentials[0]))
+    assert ended.status_code == 200
+    assert ended.json() == {"left": True, "host_id": None}
+    assert code not in main.rooms
+    assert main.store.all() == []
+
+
 def test_removing_current_player_midgame_discards_their_cards_and_advances_turn(client: TestClient):
     code, credentials = create_players(client, ("Ari", "Bo", "Cleo", "Dev"))
     start_game(client, code, credentials)
