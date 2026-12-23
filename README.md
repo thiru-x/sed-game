@@ -4,7 +4,7 @@
 
 **Three Matches. One Tap. First Place!**
 
-SED is a mobile-friendly, live party card game. The host chooses one category for the room; each player chooses one unique favourite, which becomes three matching cards. The server shuffles and deals the cards. Players pass one card on their turn. Collect three cards with the same category and name to call SED, claim a place, and let the remaining players continue.
+SED is a mobile-friendly, live party card game. The host chooses one category for the room; each player chooses one unique favourite, which becomes three matching cards. The server shuffles and deals the cards. Players pass one card on their turn. To call SED, a player's entire hand must contain exactly three cards, all with the same category and favourite value. Pass any extra cards before calling SED.
 
 ## Features
 
@@ -92,7 +92,7 @@ The database file is created automatically. `.env`, the SQLite file, and Python/
 1. Create a multiplayer room or a same-device room; joiners receive separate random session tokens and case-insensitive unique room usernames.
 2. The host selects the room-wide category. Each player submits one favourite value and readies up. The backend rejects duplicate values after trimming whitespace and case-folding.
 3. The host starts once at least three players are ready. The backend generates three unique cards per favourite, securely shuffles and deals the complete deck as evenly as possible.
-4. On each turn, the active player passes exactly one card to the next active player in the selected direction. Calls to SED are allowed at any time and the server checks the caller's actual hand.
+4. On each turn, the active player passes exactly one card to the next active player in the selected direction. A player may call SED only when their entire hand contains exactly three cards with the same category and favourite value; extra cards must be passed away first.
 5. A valid call removes exactly three matching cards and awards a position. Once one player remains, they take the last place and the game ends.
 6. `/api/rooms/{code}/ws?token=...` sends public room state plus only the authenticated connection's own hand. A reconnect sends a fresh snapshot; the UI also refreshes the session over REST.
 

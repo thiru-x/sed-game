@@ -1489,15 +1489,20 @@ body:has(.game-arena-shell) {
   box-shadow: 0 5px 13px rgba(198, 57, 48, 0.24);
 }
 
-.arena-sed-button:hover {
+.arena-sed-button:not(:disabled):hover {
   background: linear-gradient(135deg, #ff795c, #e44541);
 }
 
-.arena-help {
-  margin: 6px 0 0;
-  color: #9a8577;
-  font-size: 8px;
+.sed-eligibility-message {
+  margin: 7px 0 0;
+  color: #9a5d48;
+  font-size: 10px;
+  font-weight: 700;
   text-align: center;
+}
+
+.sed-eligibility-message.is-eligible {
+  color: #247653;
 }
 
 .arena-private {
@@ -2365,6 +2370,31 @@ body:has(.game-arena-shell) {
 .hand-card:nth-child(3n) {
   border-color: #e4eada;
   background: #eff7e9;
+}
+
+.hand-card.is-sed-match {
+  border-color: #78b28c;
+}
+
+.hand-card.is-extra-card {
+  border: 2px solid #e8755d;
+  box-shadow: 0 0 0 3px rgba(232, 117, 93, 0.14), 0 7px 15px rgba(95, 68, 39, 0.12);
+}
+
+.hand-card-category.is-matching,
+.hand-card-category.is-extra {
+  padding: 3px 6px;
+  border-radius: 99px;
+}
+
+.hand-card-category.is-matching {
+  color: #276b4c;
+  background: #dff2e5;
+}
+
+.hand-card-category.is-extra {
+  color: #a33c2b;
+  background: #ffe1d9;
 }
 
 .hand-card.is-selected {

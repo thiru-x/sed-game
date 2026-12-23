@@ -465,6 +465,48 @@ function App() {
   const needsFavorites = Boolean(
     room && currentCredential && !room.players.find((player) => player.id === currentCredential.player_id)?.has_favorites,
   );
+  const sedHand = useMemo(() => {
+    if (!room || !currentCredential) {
+      return {
+        matchingIds: new Set<string>(),
+        extraIds: new Set<string>(),
+        eligible: false,
+        message: "You need exactly three matching cards to call SED.",
+      };
+    }
+
+    const groups = new Map<string, Card[]>();
+    for (const card of room.hand) {
+      const key = JSON.stringify([card.category, card.value.trim().toLowerCase()]);
+      const group = groups.get(key) ?? [];
+      group.push(card);
+      groups.set(key, group);
+    }
+    const matchingCards = [...groups.values()].find((group) => group.length >= 3)?.slice(0, 3) ?? [];
+    const matchingIds = new Set(matchingCards.map((card) => card.id));
+    const extraIds = new Set(
+      matchingCards.length === 3
+        ? room.hand.filter((card) => !matchingIds.has(card.id)).map((card) => card.id)
+        : [],
+    );
+    const player = room.players.find((member) => member.id === currentCredential.player_id);
+    const eligible =
+      room.status === "game" &&
+      player?.active === true &&
+      room.hand.length === 3 &&
+      matchingCards.length === 3;
+
+    return {
+      matchingIds,
+      extraIds,
+      eligible,
+      message: eligible
+        ? "You have three matching cards! You can call SED."
+        : room.hand.length > 3
+          ? "Pass your extra card before calling SED."
+          : "You need exactly three matching cards to call SED.",
+    };
+  }, [room, currentCredential]);
 
   return (
     <main className="page-shell">
@@ -711,14 +753,26 @@ function App() {
                   {room.mode === "multiplayer" && !isMyTurn && <span className="wait-turn-label">Waiting for {currentPlayer?.name ?? "next player"}</span>}
                 </div>
                 <div className="arena-hand-cards">
-                  {room.hand.map((card, index) => <GameCard key={card.id} card={card} index={index} selected={selectedCard === card.id} onSelect={() => setSelectedCard(card.id)} disabled={!isMyTurn} />)}
+                  {room.hand.map((card, index) => (
+                    <GameCard
+                      key={card.id}
+                      card={card}
+                      index={index}
+                      selected={selectedCard === card.id}
+                      onSelect={() => setSelectedCard(card.id)}
+                      disabled={!isMyTurn}
+                      marker={sedHand.matchingIds.has(card.id) ? "matching" : sedHand.extraIds.has(card.id) ? "extra" : undefined}
+                    />
+                  ))}
                   {room.hand.length === 0 && <p className="empty-hand">No cards left in your hand.</p>}
                 </div>
                 <div className="arena-actions">
                   <button className="button arena-pass-button" disabled={!selectedCard || !isMyTurn} onClick={passCard}><ArrowRight size={17} /> Pass selected card</button>
-                  <button className="button arena-sed-button" onClick={callSed}><Sparkles size={17} /> Call SED!</button>
+                  <button className="button arena-sed-button" disabled={!sedHand.eligible} onClick={callSed}><Sparkles size={17} /> Call SED!</button>
                 </div>
-                {!isMyTurn && room.mode === "multiplayer" && <p className="arena-help">You can call SED whenever three matching cards are in your hand.</p>}
+                <p className={`sed-eligibility-message ${sedHand.eligible ? "is-eligible" : ""}`} role="status" aria-live="polite">
+                  {sedHand.message}
+                </p>
               </>
             )}
           </section>
@@ -776,10 +830,13 @@ function App() {
   );
 }
 
-function GameCard({ card, index, selected, onSelect, disabled }: { card: Card; index: number; selected: boolean; onSelect: () => void; disabled: boolean }) {
+function GameCard({ card, index, selected, onSelect, disabled, marker }: { card: Card; index: number; selected: boolean; onSelect: () => void; disabled: boolean; marker?: "matching" | "extra" }) {
   return (
-    <motion.button className={`hand-card ${selected ? "is-selected" : ""}`} onClick={onSelect} disabled={disabled} initial={{ opacity: 0, y: 14, rotate: index % 2 ? 4 : -4 }} animate={{ opacity: 1, y: 0, rotate: selected ? -4 : index % 2 ? 2 : -2 }} whileHover={{ y: -5 }} transition={{ delay: index * 0.045 }} aria-pressed={selected}>
-      <span className="hand-card-category">{card.category}</span><span className="hand-card-emoji">{card.emoji}</span><strong>{card.value}</strong><span className="hand-card-select">{selected ? <Check size={14} /> : "Tap to pass"}</span>
+    <motion.button className={`hand-card ${selected ? "is-selected" : ""} ${marker === "matching" ? "is-sed-match" : ""} ${marker === "extra" ? "is-extra-card" : ""}`} onClick={onSelect} disabled={disabled} initial={{ opacity: 0, y: 14, rotate: index % 2 ? 4 : -4 }} animate={{ opacity: 1, y: 0, rotate: selected ? -4 : index % 2 ? 2 : -2 }} whileHover={{ y: -5 }} transition={{ delay: index * 0.045 }} aria-pressed={selected}>
+      <span className={`hand-card-category ${marker ? `is-${marker}` : ""}`}>
+        {marker === "matching" ? "MATCH" : marker === "extra" ? "PASS THIS" : card.category}
+      </span>
+      <span className="hand-card-emoji">{card.emoji}</span><strong>{card.value}</strong><span className="hand-card-select">{selected ? <Check size={14} /> : "Tap to pass"}</span>
     </motion.button>
   );
 }

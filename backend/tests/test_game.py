@@ -61,6 +61,32 @@ def start_game(client: TestClient, code: str, credentials: list[dict], same: boo
     return response.json()["room"]
 
 
+def assign_player_hand(room: dict, player_id: str, cards: list[tuple[str, str]]) -> None:
+    player = next(member for member in room["players"] if member["id"] == player_id)
+    all_card_ids = list(room["cards"])
+    assigned_ids = all_card_ids[: len(cards)]
+    other_players = [member for member in room["players"] if member["id"] != player_id]
+
+    for member in room["players"]:
+        member["hand"] = []
+    for card_id, (category, value) in zip(assigned_ids, cards):
+        room["cards"][card_id].update(
+            {
+                "category": category,
+                "value": value,
+                "emoji": main.CARD_EMOJI[category],
+                "owner": player_id,
+            }
+        )
+        player["hand"].append(card_id)
+    for index, card_id in enumerate(all_card_ids[len(cards) :]):
+        recipient = other_players[index % len(other_players)]
+        recipient["hand"].append(card_id)
+        room["cards"][card_id]["owner"] = recipient["id"]
+    room["current_turn"] = player_id
+    room["round_passers"] = []
+
+
 def test_room_creation_join_limit_and_session_authorization(client: TestClient):
     code, credentials = create_players(client)
     assert len(code) == 5
@@ -254,6 +280,151 @@ def test_passing_is_turn_validated_single_card_and_persisted(client: TestClient)
     assert reloaded["cards"][card_id]["owner"] == credentials[1]["player_id"]
 
 
+@pytest.mark.parametrize(
+    ("cards", "expected_status"),
+    [
+        pytest.param([("Animal", "Cow")] * 3, 200, id="exact-three-matching"),
+        pytest.param([("Animal", "Cow")] * 3 + [("Animal", "Dog")], 409, id="odd-card"),
+        pytest.param(
+            [("Animal", "Cow")] * 3 + [("Animal", "Dog"), ("Animal", "Cat")],
+            409,
+            id="two-extra-cards",
+        ),
+        pytest.param([("Animal", "Cow")] * 2, 409, id="fewer-than-three"),
+        pytest.param(
+            [("Animal", "Cow"), ("Animal", "Cow"), ("Animal", "Dog")],
+            409,
+            id="not-all-matching",
+        ),
+        pytest.param(
+            [("Animal", "Cow"), ("Animal", "Cow"), ("Food", "Cow")],
+            409,
+            id="category-mismatch",
+        ),
+    ],
+)
+def test_sed_requires_exactly_three_cards_with_same_category_and_value(
+    client: TestClient, cards: list[tuple[str, str]], expected_status: int
+):
+    code, credentials = create_players(client)
+    start_game(client, code, credentials)
+    room = main.rooms[code]
+    assign_player_hand(room, credentials[0]["player_id"], cards)
+
+    response = client.post(f"/api/rooms/{code}/sed", headers=headers(credentials[0]))
+    assert response.status_code == expected_status
+    if expected_status == 409:
+        assert room["players"][0]["active"] is True
+        assert room["rankings"] == []
+
+
+def test_extra_card_must_be_passed_and_passing_a_matching_card_stays_ineligible(client: TestClient):
+    code, credentials = create_players(client)
+    start_game(client, code, credentials)
+    room = main.rooms[code]
+    assign_player_hand(
+        room,
+        credentials[0]["player_id"],
+        [("Animal", "Cow")] * 3 + [("Animal", "Dog")],
+    )
+    player = room["players"][0]
+
+    early_sed = client.post(f"/api/rooms/{code}/sed", headers=headers(credentials[0]))
+    assert early_sed.status_code == 409
+    assert early_sed.json()["detail"] == "Pass your extra card before calling SED."
+
+    passed = client.post(
+        f"/api/rooms/{code}/pass",
+        headers=headers(credentials[0]),
+        json={"card_id": player["hand"][0]},
+    )
+    assert passed.status_code == 200
+    assert len(player["hand"]) == 3
+    wrong_card_sed = client.post(f"/api/rooms/{code}/sed", headers=headers(credentials[0]))
+    assert wrong_card_sed.status_code == 409
+    assert wrong_card_sed.json()["detail"] == (
+        "All three cards must have the same category and favourite to call SED."
+    )
+
+
+def test_passing_odd_card_enables_sed_and_broadcasts_persisted_result(client: TestClient):
+    code, credentials = create_players(client)
+    start_game(client, code, credentials)
+    room = main.rooms[code]
+    assign_player_hand(
+        room,
+        credentials[0]["player_id"],
+        [("Animal", "Cow")] * 3 + [("Animal", "Dog")],
+    )
+    player = room["players"][0]
+    odd_card_id = player["hand"][-1]
+
+    host_url = f"/api/rooms/{code}/ws?token={credentials[0]['token']}"
+    recipient_url = f"/api/rooms/{code}/ws?token={credentials[1]['token']}"
+    with client.websocket_connect(host_url) as host_socket:
+        host_socket.receive_json()
+        with client.websocket_connect(recipient_url) as recipient_socket:
+            recipient_socket.receive_json()
+            passed = client.post(
+                f"/api/rooms/{code}/pass",
+                headers=headers(credentials[0]),
+                json={"card_id": odd_card_id},
+            )
+            assert passed.status_code == 200
+            host_update = host_socket.receive_json()["state"]
+            recipient_update = recipient_socket.receive_json()["state"]
+            assert len(host_update["hand"]) == 3
+            assert {(card["category"], card["value"]) for card in host_update["hand"]} == {
+                ("Animal", "Cow")
+            }
+            assert odd_card_id in {card["id"] for card in recipient_update["hand"]}
+
+            sed = client.post(f"/api/rooms/{code}/sed", headers=headers(credentials[0]))
+            assert sed.status_code == 200
+            assert sed.json()["room"]["rankings"][0]["player_id"] == credentials[0]["player_id"]
+            host_finished = host_socket.receive_json()["state"]
+            recipient_finished = recipient_socket.receive_json()["state"]
+            assert host_finished["hand"] == []
+            assert recipient_finished["rankings"][0]["name"] == "Ari"
+
+    persisted = main.RoomStore(main.store.path).all()[0]
+    assert persisted["players"][0]["active"] is False
+    assert persisted["players"][0]["hand"] == []
+    assert persisted["rankings"][0]["position"] == 1
+
+
+def test_sed_eligibility_is_independent_for_each_player(client: TestClient):
+    code, credentials = create_players(client)
+    start_game(client, code, credentials)
+    room = main.rooms[code]
+    first, second, third = room["players"]
+    for card_id in first["hand"]:
+        room["cards"][card_id].update(category="Animal", value="Cow")
+    extra_card_id = third["hand"].pop()
+    second["hand"].append(extra_card_id)
+    for card_id in second["hand"][:3]:
+        room["cards"][card_id].update(category="Animal", value="Dog")
+    room["cards"][extra_card_id].update(category="Animal", value="Cat", owner=second["id"])
+
+    first_sed = client.post(f"/api/rooms/{code}/sed", headers=headers(credentials[0]))
+    second_early_sed = client.post(f"/api/rooms/{code}/sed", headers=headers(credentials[1]))
+    assert first_sed.status_code == 200
+    assert second_early_sed.status_code == 409
+
+    passed = client.post(
+        f"/api/rooms/{code}/pass",
+        headers=headers(credentials[1]),
+        json={"card_id": extra_card_id},
+    )
+    assert passed.status_code == 200
+    second_sed = client.post(f"/api/rooms/{code}/sed", headers=headers(credentials[1]))
+    assert second_sed.status_code == 200
+    assert [entry["player_id"] for entry in second_sed.json()["room"]["rankings"][:2]] == [
+        credentials[0]["player_id"],
+        credentials[1]["player_id"],
+    ]
+
+
 def test_invalid_sed_then_three_matches_remove_exactly_three_and_rank_players(client: TestClient):
     code, credentials = create_players(client)
     start_game(client, code, credentials)
@@ -327,6 +498,13 @@ def test_sed_during_turn_skips_players_who_already_passed(client: TestClient):
     for card_id in current_player["hand"]:
         room["cards"][card_id]["category"] = "Fruit"
         room["cards"][card_id]["value"] = "Mango"
+    passed_extra = client.post(
+        f"/api/rooms/{code}/pass",
+        headers=headers(credentials[1]),
+        json={"card_id": current_player["hand"][0]},
+    )
+    assert passed_extra.status_code == 200
+    assert len(current_player["hand"]) == 3
     sed = client.post(f"/api/rooms/{code}/sed", headers=headers(credentials[1]))
     assert sed.status_code == 200
     assert sed.json()["room"]["current_turn"] == credentials[2]["player_id"]

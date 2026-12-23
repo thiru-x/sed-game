@@ -636,14 +636,27 @@ async def call_sed(code: str, authorization: str | None = Header(default=None)) 
             raise HTTPException(status_code=409, detail="There is no active game.")
         if not player["active"]:
             raise HTTPException(status_code=403, detail="You have already finished.")
+        if len(player["hand"]) > 3:
+            raise HTTPException(
+                status_code=409,
+                detail="Pass your extra card before calling SED.",
+            )
+        if len(player["hand"]) < 3:
+            raise HTTPException(
+                status_code=409,
+                detail="You need exactly three cards to call SED.",
+            )
         counts = Counter(
             (room["cards"][card_id]["category"], room["cards"][card_id]["value"].casefold())
             for card_id in player["hand"]
             if card_id in room["cards"]
         )
-        matching = next((key for key, count in counts.items() if count >= 3), None)
+        matching = next((key for key, count in counts.items() if count == 3), None)
         if matching is None:
-            raise HTTPException(status_code=409, detail="No SED yet—collect three identical cards first.")
+            raise HTTPException(
+                status_code=409,
+                detail="All three cards must have the same category and favourite to call SED.",
+            )
         matched_ids: list[str] = []
         for card_id in player["hand"]:
             card = room["cards"].get(card_id)
