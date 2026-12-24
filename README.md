@@ -1,4 +1,4 @@
-# sed-game
+# SED-game
 
 ## SED (Shuffle. Exchange. Dominate) — The Traditional Friends Game
 
