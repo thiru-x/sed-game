@@ -1,6 +1,6 @@
 # sed-game
 
-## SED — The Traditional Friends Game
+## SED (Shuffle. Exchange. Dominate) — The Traditional Friends Game
 
 **Three Matches. One Tap. First Place!**
 
@@ -97,6 +97,9 @@ The database file is created automatically. `.env`, the SQLite file, and Python/
 6. `/api/rooms/{code}/ws?token=...` sends public room state plus only the authenticated connection's own hand. A reconnect sends a fresh snapshot; the UI also refreshes the session over REST.
 
 Important routes are `POST /api/rooms`, `POST /api/rooms/{code}/join`, `GET /api/rooms/{code}`, `POST /category`, `/favorites`, `/ready`, `/direction`, `/start`, `/pass`, `/sed`, `/players/{player_id}/remove`, `/leave`, and `/reset`. Mutating requests use `Authorization: Bearer <player-token>`. Each player controls only their own category and favourite; changing a category or favourite is restricted to the lobby. Passing direction, game start, and player removal remain host-controlled. Removing or leaving revokes that player's session and selection, discards remaining cards during an active game, closes their live sockets, and broadcasts the updated room. When a multiplayer host leaves, the next remaining player in room order becomes host. Leaving a same-device room as its host ends the room for everyone.
+
+<img width="1093" height="293" alt="Screenshot 2026-12-24 100329" src="https://github.com/user-attachments/assets/fd230a9b-6736-46bd-a448-7069bbd74326" />
+
 
 ## Deployment preparation
 
