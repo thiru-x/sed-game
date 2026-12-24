@@ -75,6 +75,9 @@ cd E:\sed\frontend
 npm run build
 ```
 
+<img width="1536" height="1024" alt="be2c5c54-fba9-4152-9670-2efa787d44b1" src="https://github.com/user-attachments/assets/a57b6bb1-2431-4c77-a4bc-77c6a34a78d4" />
+
+
 ## Configuration
 
 Copy [.env.example](./.env.example) to `.env` and adjust:
