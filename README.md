@@ -98,7 +98,20 @@ The database file is created automatically. `.env`, the SQLite file, and Python/
 
 Important routes are `POST /api/rooms`, `POST /api/rooms/{code}/join`, `GET /api/rooms/{code}`, `POST /category`, `/favorites`, `/ready`, `/direction`, `/start`, `/pass`, `/sed`, `/players/{player_id}/remove`, `/leave`, and `/reset`. Mutating requests use `Authorization: Bearer <player-token>`. Each player controls only their own category and favourite; changing a category or favourite is restricted to the lobby. Passing direction, game start, and player removal remain host-controlled. Removing or leaving revokes that player's session and selection, discards remaining cards during an active game, closes their live sockets, and broadcasts the updated room. When a multiplayer host leaves, the next remaining player in room order becomes host. Leaving a same-device room as its host ends the room for everyone.
 
+<img width="1087" height="646" alt="Screenshot 2026-12-24 095253" src="https://github.com/user-attachments/assets/50655f86-e1fe-4604-9e80-14226ba0b88d" />
+
+<img width="390" height="428" alt="Screenshot 2026-12-24 095331" src="https://github.com/user-attachments/assets/dc678ca8-2903-49a9-bcb5-c0340dc109c5" />
+
+<img width="1085" height="785" alt="Screenshot 2026-12-24 095409" src="https://github.com/user-attachments/assets/6bd8812f-387d-4e9b-a961-165a8783b494" />
+
+<img width="463" height="395" alt="Screenshot 2026-12-24 095425" src="https://github.com/user-attachments/assets/f6749d98-da29-49d5-8291-681549114825" />
+
+<img width="1917" height="875" alt="Screenshot 2026-12-24 100215" src="https://github.com/user-attachments/assets/1958477b-9668-414e-854b-f91b8a4d53b0" />
+
 <img width="1093" height="293" alt="Screenshot 2026-12-24 100329" src="https://github.com/user-attachments/assets/fd230a9b-6736-46bd-a448-7069bbd74326" />
+
+<img width="1217" height="820" alt="Screenshot 2026-12-24 100404" src="https://github.com/user-attachments/assets/9eb325eb-cd7a-4d3d-885b-c88e5487a339" />
+
 
 
 ## Deployment preparation
